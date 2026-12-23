@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use rune::{TextEdit, Waker};
 
 use crate::backend::{Passkey, PasskeyStore, encode_base64url, encode_hex};
+use crate::lock::BiometricStatus;
 use crate::updater::{UpdateCheckOutcome, UpdateInfo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +90,10 @@ pub enum BgEvent {
     },
     UpdateChecked(Result<UpdateCheckOutcome, String>),
     UpdateInstallResult(Result<(), String>),
+    LockInfo(crate::lock::BiometricStatus),
+    LockUnlock(crate::lock::BiometricOutcome),
+    LockVerify(Result<bool, String>),
+    LockSave(Result<(), String>),
 }
 
 pub struct AppState {
@@ -115,6 +120,25 @@ pub struct AppState {
     pub toast: Option<Toast>,
     pub copied_field: Option<CopiedField>,
     pub copied_until: Option<Instant>,
+    // ---- app lock (Windows Hello / passcode) ----
+    /// True when the vault is currently locked (lock screen visible).
+    pub locked: bool,
+    /// True once a passcode exists in Credential Manager (lock available).
+    pub lock_enabled: bool,
+    /// Biometric capability on this machine.
+    pub biometric: BiometricStatus,
+    /// Passcode field while unlocking / setting.
+    pub passcode_input: TextEdit,
+    /// Confirmation field while setting a passcode.
+    pub passcode_confirm: TextEdit,
+    /// Set-mode: two fields asking for a new passcode.
+    pub setting_passcode: bool,
+    /// Lock-screen error message (wrong passcode, mismatch, etc).
+    pub lock_error: Option<String>,
+    /// True while a biometric prompt is pending.
+    pub biometric_prompting: bool,
+    /// True while a passcode verify/save is in flight.
+    pub verifying: bool,
     waker: Option<Waker>,
     bg_tx: mpsc::Sender<BgEvent>,
     bg_rx: mpsc::Receiver<BgEvent>,
@@ -147,6 +171,15 @@ impl AppState {
             toast: None,
             copied_field: None,
             copied_until: None,
+            locked: false,
+            lock_enabled: false,
+            biometric: BiometricStatus::Unavailable,
+            passcode_input: TextEdit::new(""),
+            passcode_confirm: TextEdit::new(""),
+            setting_passcode: false,
+            lock_error: None,
+            biometric_prompting: false,
+            verifying: false,
             waker: None,
             bg_tx,
             bg_rx,
@@ -266,6 +299,58 @@ impl AppState {
                         Err(err) => self.set_toast(BannerKind::Error, err),
                     }
                 }
+                BgEvent::LockInfo(status) => {
+                    self.biometric = status;
+                    // The lock screen auto-prompts once we know biometrics exist.
+                    self.maybe_prompt_biometric();
+                }
+                BgEvent::LockUnlock(outcome) => {
+                    self.biometric_prompting = false;
+                    match outcome {
+                        crate::lock::BiometricOutcome::Verified => {
+                            self.unlock();
+                        }
+                        crate::lock::BiometricOutcome::Canceled => {
+                            // Leave the prompt closed; user can retry manually.
+                        }
+                        crate::lock::BiometricOutcome::Failed => {
+                            self.lock_error = Some(
+                                "Biometric check failed. Use your passcode below.".to_string(),
+                            );
+                            changed = true;
+                        }
+                    }
+                }
+                BgEvent::LockVerify(res) => {
+                    self.verifying = false;
+                    match res {
+                        Ok(true) => self.unlock(),
+                        Ok(false) => {
+                            self.passcode_input = TextEdit::new("");
+                            self.lock_error =
+                                Some("Incorrect passcode.".to_string());
+                        }
+                        Err(err) => {
+                            self.lock_error = Some(err);
+                        }
+                    }
+                }
+                BgEvent::LockSave(res) => {
+                    self.verifying = false;
+                    match res {
+                        Ok(()) => {
+                            self.lock_enabled = true;
+                            self.setting_passcode = false;
+                            self.passcode_input = TextEdit::new("");
+                            self.passcode_confirm = TextEdit::new("");
+                            self.lock_error = None;
+                            self.unlock();
+                        }
+                        Err(err) => {
+                            self.lock_error = Some(err);
+                        }
+                    }
+                }
             }
         }
 
@@ -320,7 +405,7 @@ impl AppState {
         self.installing_update = true;
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            let res = crate::updater::download_verify_and_install(&info);
+            let res = crate::updater::download_setup_and_install(&info);
             let _ = tx.send(BgEvent::UpdateInstallResult(res));
             waker();
         });
@@ -330,6 +415,121 @@ impl AppState {
         if !self.installing_update {
             self.available_update = None;
         }
+    }
+
+    // ---- app lock (Windows Hello / passcode) ----
+
+    /// Startup entry point — called from the setup hook, deliberately not from
+    /// `new()`, so unit tests never touch the real Credential Manager. Locks
+    /// the UI when a passcode exists and resolves biometric availability.
+    pub fn init_lock(&mut self) {
+        self.lock_enabled = crate::lock::passcode_set();
+        if self.lock_enabled {
+            self.locked = true;
+            self.start_lock_check();
+        }
+    }
+
+    /// Menu action: lock the vault right away.
+    pub fn lock_now(&mut self) {
+        if self.locked || !self.lock_enabled {
+            return;
+        }
+        self.reset_lock_form();
+        self.locked = true;
+        self.start_lock_check();
+    }
+
+    /// Menu action: open the lock screen in "set a new passcode" mode.
+    pub fn begin_set_passcode(&mut self) {
+        if self.locked {
+            return;
+        }
+        self.reset_lock_form();
+        self.locked = true;
+        self.setting_passcode = true;
+    }
+
+    /// Leave set-mode and return to the app without saving anything.
+    pub fn cancel_set_passcode(&mut self) {
+        self.reset_lock_form();
+        self.locked = false;
+    }
+
+    /// Clear the lock screen after a successful unlock or passcode save.
+    pub fn unlock(&mut self) {
+        self.reset_lock_form();
+        self.locked = false;
+    }
+
+    fn reset_lock_form(&mut self) {
+        self.passcode_input = TextEdit::new("");
+        self.passcode_confirm = TextEdit::new("");
+        self.setting_passcode = false;
+        self.lock_error = None;
+        self.biometric_prompting = false;
+        self.verifying = false;
+    }
+
+    /// Enter/Save on the lock screen: verify the passcode, or save the new
+    /// one when in set-mode. Both run on worker threads.
+    pub fn submit_passcode(&mut self) {
+        if self.verifying {
+            return;
+        }
+        if self.setting_passcode {
+            let pass = self.passcode_input.text.clone();
+            let confirm = self.passcode_confirm.text.clone();
+            if pass.chars().count() < crate::lock::MIN_PASSCODE_LEN {
+                self.lock_error = Some(format!(
+                    "Passcode must be at least {} characters.",
+                    crate::lock::MIN_PASSCODE_LEN
+                ));
+                return;
+            }
+            if pass != confirm {
+                self.passcode_confirm = TextEdit::new("");
+                self.lock_error = Some("Passcodes do not match.".to_string());
+                return;
+            }
+            self.verifying = true;
+            self.lock_error = None;
+            crate::lock::start_save_passcode(self.bg_tx.clone(), self.lock_waker(), pass);
+        } else {
+            let pass = self.passcode_input.text.clone();
+            if pass.is_empty() {
+                self.lock_error = Some("Enter your passcode.".to_string());
+                return;
+            }
+            self.verifying = true;
+            self.lock_error = None;
+            crate::lock::start_verify_passcode(self.bg_tx.clone(), self.lock_waker(), pass);
+        }
+    }
+
+    /// Auto-show the consent prompt once when the lock screen appears and
+    /// Windows Hello is available on this device.
+    pub fn maybe_prompt_biometric(&mut self) {
+        if !self.locked
+            || self.setting_passcode
+            || self.biometric_prompting
+            || self.verifying
+            || self.biometric != BiometricStatus::Available
+        {
+            return;
+        }
+        self.biometric_prompting = true;
+        crate::lock::start_biometric_unlock(self.bg_tx.clone(), self.lock_waker());
+    }
+
+    fn start_lock_check(&mut self) {
+        crate::lock::start_lock_check(self.bg_tx.clone(), self.lock_waker());
+    }
+
+    fn lock_waker(&self) -> Waker {
+        self.waker
+            .clone()
+            .unwrap_or_else(|| Arc::new(|| {}))
     }
 
     pub fn set_toast(&mut self, kind: BannerKind, msg: String) {
@@ -952,8 +1152,7 @@ mod tests {
 
         let info = UpdateInfo {
             tag: "v0.2.0".into(),
-            exe_url: "https://example.com/passkey-vault.exe".into(),
-            checksums_url: "https://example.com/SHA256SUMS.txt".into(),
+            setup_url: "https://example.com/PasskeyVault-0.2.0-Setup.exe".into(),
             notes: "New release".into(),
         };
         s.checking_updates = true;

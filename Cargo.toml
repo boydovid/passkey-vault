@@ -1,11 +1,25 @@
 [package]
 name = "passkey-vault"
-version = "0.1.2"
+version = "1.0.0"
 edition = "2024"
 description = "Native Windows desktop passkey viewer built with Rune and Win32 WebAuthn"
 
 [dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["std", "simple"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Security_Credentials",
+    "Security_Credentials_UI",
+] }
+windows-future = "0.2"
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

@@ -3,6 +3,7 @@
 
 mod backend;
 mod icons;
+mod lock;
 mod state;
 mod theme;
 mod updater;
@@ -17,12 +18,15 @@ use rune::{
     TextEdit, Titlebar, Tx, col, el, row, text, text_input,
 };
 
+use crate::lock::BiometricStatus;
 use backend::{DemoStore, Passkey, PasskeyStore, WindowsHelloStore, domain_monogram};
 use icons::ui_icon;
 use state::{AppState, BannerKind, CopiedField, EncodingKind, FilterKind, PendingDelete, Toast};
 use theme::{Palette, space};
 
 static LAST_COMPACT: AtomicBool = AtomicBool::new(false);
+/// One-shot request to focus the lock screen passcode field once it renders.
+static LOCK_FOCUS_PENDING: AtomicBool = AtomicBool::new(false);
 const TITLEBAR_HEIGHT: f32 = 42.0;
 
 fn init_live() -> AppState {
@@ -35,6 +39,22 @@ fn init_demo_interactive() -> AppState {
 
 fn init_demo_instant() -> AppState {
     AppState::new(Arc::new(DemoStore::new()))
+}
+
+/// AppSpec.setup hook: install the waker, then check for a stored passcode.
+/// Headless runs (--snap / scene listing) never touch the Credential Manager,
+/// so unit tests and snapshot tooling can't be locked out.
+fn app_setup(s: &mut AppState, w: rune::Waker) {
+    s.set_waker(w);
+    let headless = std::env::args().any(|a| {
+        a == "--snap" || a == "--list-scenes" || a == "--list-stories"
+    });
+    if !headless {
+        s.init_lock();
+        if s.locked {
+            LOCK_FOCUS_PENDING.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 fn main() {
@@ -81,8 +101,14 @@ fn main() {
 
     App::new(AppSpec::<AppState> {
         min_size: Some((440.0, 480.0)),
-        setup: Some(|s, w| s.set_waker(w)),
-        poll: Some(|s, _now, _tx| s.poll_background()),
+        setup: Some(app_setup),
+        poll: Some(|s, _now, tx| {
+            let changed = s.poll_background();
+            if s.locked && LOCK_FOCUS_PENDING.swap(false, Ordering::Relaxed) {
+                tx.focus_when_shown("lock-passcode", false);
+            }
+            changed
+        }),
         on_key: Some(on_global_key),
         scenes: &[
             ("default", |_| {}),
@@ -116,6 +142,19 @@ fn copy_text(s: &mut AppState, field: CopiedField, value: String) {
 }
 
 fn on_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.locked {
+        // The lock screen owns Enter/Escape; every other key falls through to
+        // the focused passcode field.
+        if ev.key == Key::Enter {
+            s.submit_passcode();
+            return true;
+        }
+        if ev.key == Key::Escape && s.setting_passcode {
+            s.cancel_set_passcode();
+            return true;
+        }
+        return false;
+    }
     if s.app_menu_open {
         if ev.key == Key::Escape {
             s.app_menu_open = false;
@@ -227,6 +266,10 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let [_, _, vw, vh] = cx.visible_viewport();
     let is_compact = vw < 760.0;
     LAST_COMPACT.store(is_compact, Ordering::Relaxed);
+
+    if s.locked {
+        return lock_screen(s, p);
+    }
 
     let mut workspace = row()
         .key("workspace")
@@ -566,6 +609,24 @@ fn app_menu_popover(s: &AppState, p: Palette, insets: ChromeInsets, is_compact: 
         s.start_check_updates();
     });
 
+    let lock_item = if s.lock_enabled {
+        menu_row("menu-lock", &icons::LOCK, "Lock vault", None, p).on_press(
+            |s: &mut AppState| {
+                s.app_menu_open = false;
+                s.lock_now();
+                LOCK_FOCUS_PENDING.store(true, Ordering::Relaxed);
+            },
+        )
+    } else {
+        menu_row("menu-lock", &icons::LOCK, "Set passcode", None, p).on_press(
+            |s: &mut AppState| {
+                s.app_menu_open = false;
+                s.begin_set_passcode();
+                LOCK_FOCUS_PENDING.store(true, Ordering::Relaxed);
+            },
+        )
+    };
+
     col()
         .key("app-menu-popover")
         .absolute(x, y)
@@ -583,6 +644,8 @@ fn app_menu_popover(s: &AppState, p: Palette, insets: ChromeInsets, is_compact: 
         .child(shortcuts_item)
         .child(el().w_full().h(1.0).fill(p.border))
         .child(update_item)
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(lock_item)
 }
 
 fn menu_row(
@@ -1586,6 +1649,123 @@ fn action_button(key: &'static str, label: &'static str, p: Palette) -> El {
         .child(text(label).font(type_::LABEL).color(p.fg))
 }
 
+fn lock_screen(s: &AppState, p: Palette) -> El {
+    let setting = s.setting_passcode;
+    let title = if setting { "Set a passcode" } else { "Vault locked" };
+    let primary_label = match (setting, s.verifying) {
+        (true, _) => "Save passcode",
+        (false, true) => "Checking…",
+        (false, false) => "Unlock",
+    };
+
+    let mut actions = row().w_full().justify_end().gap(space::SM);
+
+    if !setting && s.biometric == BiometricStatus::Available {
+        actions = actions.child(
+            el().key("lock-biometric")
+                .px(space::LG)
+                .py(6.0)
+                .radius(radius::SM)
+                .fill(p.surface_elevated)
+                .border(1.0, p.border_strong)
+                .hover(p.row_hover)
+                .center_y()
+                .gap(space::SM)
+                .child(ui_icon(&icons::LOCK, 13.0, p.muted_fg))
+                .child(text("Biometric unlock").font(type_::LABEL).color(p.fg))
+                .on_press(|s: &mut AppState| s.maybe_prompt_biometric()),
+        );
+    }
+
+    if setting {
+        actions = actions.child(
+            action_button("lock-cancel", "Cancel", p)
+                .on_press(|s: &mut AppState| s.cancel_set_passcode()),
+        );
+    }
+
+    actions = actions.child(
+        el().key("lock-submit")
+            .px(space::LG)
+            .py(6.0)
+            .radius(radius::SM)
+            .fill(p.primary)
+            .hover(p.primary.alpha(0.85))
+            .child(text(primary_label).font(type_::LABEL).color(p.on_primary))
+            .on_press(|s: &mut AppState| s.submit_passcode()),
+    );
+
+    let mut dialog = col()
+        .key("lock-dialog")
+        .role("dialog")
+        .label(if setting { "Set a passcode" } else { "Vault locked" })
+        .w(380.0)
+        .padding(space::XL)
+        .gap(space::LG)
+        .radius(radius::MD)
+        .fill(p.surface)
+        .border(1.0, p.border_strong);
+
+    dialog = dialog.child(
+        row()
+            .gap(space::SM)
+            .center_y()
+            .child(ui_icon(&icons::LOCK, 18.0, p.primary))
+            .child(text(title).font(type_::TITLE).color(p.fg)),
+    );
+
+    let hint = if setting {
+        format!(
+            "Choose a passcode of at least {} characters. It locks the app each time it starts.",
+            crate::lock::MIN_PASSCODE_LEN
+        )
+    } else {
+        "Enter your passcode to unlock the vault.".to_string()
+    };
+    dialog = dialog.child(text(hint).font(type_::BODY).color(p.muted_fg));
+
+    dialog = dialog.child(
+        text_input(&s.passcode_input, type_::BODY)
+            .key("lock-passcode")
+            .label("Passcode")
+            .secure()
+            .single_line()
+            .w_full()
+            .color(p.fg)
+            .placeholder(if setting { "New passcode" } else { "Passcode" }, p.muted_fg)
+            .on_edit(|s: &mut AppState| &mut s.passcode_input),
+    );
+
+    if setting {
+        dialog = dialog.child(
+            text_input(&s.passcode_confirm, type_::BODY)
+                .key("lock-passcode-confirm")
+                .label("Confirm passcode")
+                .secure()
+                .single_line()
+                .w_full()
+                .color(p.fg)
+                .placeholder("Repeat passcode", p.muted_fg)
+                .on_edit(|s: &mut AppState| &mut s.passcode_confirm),
+        );
+    }
+
+    if let Some(err) = &s.lock_error {
+        dialog = dialog.child(
+            text(err.clone()).font(type_::LABEL).color(p.destructive),
+        );
+    }
+
+    dialog = dialog.child(actions);
+
+    el().key("lock-scrim")
+        .w_full()
+        .h_full()
+        .fill(p.bg)
+        .center()
+        .child(dialog)
+}
+
 fn delete_modal(s: &AppState, p: Palette) -> El {
     let (title, body) = match &s.pending_delete {
         Some(PendingDelete::Single(_)) => {
@@ -1836,7 +2016,7 @@ fn update_modal(info: &updater::UpdateInfo, installing: bool, p: Palette) -> El 
                         })
                         .child(
                             text(if installing {
-                                "Installing & verifying…"
+                                "Downloading installer…"
                             } else {
                                 "Download & Install"
                             })

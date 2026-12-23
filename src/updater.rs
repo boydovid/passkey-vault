@@ -1,19 +1,22 @@
-//! GitHub Releases update checker, SHA-256 verifier, and Windows self-updater.
+//! GitHub Releases update checker and Windows self-updater.
+//!
+//! Releases ship a single Inno Setup installer (`PasskeyVault-<version>-Setup.exe`).
+//! Self-update downloads that installer, drops a relaunch flag, and re-runs it
+//! silently; the installer relaunches the app afterwards.
 
 use std::path::PathBuf;
 
 pub const GITHUB_REPO: &str = "boydovid/passkey-vault";
-pub const ASSET_EXE_NAME: &str = "passkey-vault.exe";
-pub const ASSET_CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
+pub const ASSET_SETUP_PREFIX: &str = "PasskeyVault-";
+pub const ASSET_SETUP_SUFFIX: &str = "-Setup.exe";
 
 const MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
-const MAX_EXE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_SETUP_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateInfo {
     pub tag: String,
-    pub exe_url: String,
-    pub checksums_url: String,
+    pub setup_url: String,
     pub notes: String,
 }
 
@@ -43,109 +46,6 @@ pub fn is_newer_version(current: &str, latest_tag: &str) -> bool {
     }
 }
 
-/// Computes the lowercase hex SHA-256 digest (FIPS 180-4) of `data`.
-pub fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() + 8) % 64 != 0 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for block in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write;
-        let _ = write!(out, "{word:08x}");
-    }
-    out
-}
-
-/// Extracts the 64-character lowercase SHA-256 hex digest for `asset_name` from `SHA256SUMS.txt`.
-pub fn parse_sha256sums(content: &str, asset_name: &str) -> Option<String> {
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let hash = parts.next()?;
-        let file = parts.next()?.trim_start_matches('*');
-        if file == asset_name
-            && hash.len() == 64
-            && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Some(hash.to_ascii_lowercase());
-        }
-    }
-    None
-}
-
 /// Parses a GitHub `/releases/latest` JSON payload into [`UpdateInfo`].
 pub fn parse_release_json(json: &str) -> Result<UpdateInfo, String> {
     let tag = extract_top_string(json, "tag_name")
@@ -155,8 +55,7 @@ pub fn parse_release_json(json: &str) -> Result<UpdateInfo, String> {
     let assets_slice = extract_top_array(json, "assets")
         .ok_or_else(|| "Release metadata is missing 'assets'.".to_string())?;
 
-    let mut exe_url: Option<String> = None;
-    let mut checksums_url: Option<String> = None;
+    let mut setup_url: Option<String> = None;
 
     for obj in iter_json_objects(assets_slice) {
         let Some(name) = extract_top_string(obj, "name") else {
@@ -168,24 +67,21 @@ pub fn parse_release_json(json: &str) -> Result<UpdateInfo, String> {
         if !url.starts_with("https://") {
             continue;
         }
-        if name == ASSET_EXE_NAME {
-            exe_url = Some(url);
-        } else if name == ASSET_CHECKSUMS_NAME {
-            checksums_url = Some(url);
+        if name.starts_with(ASSET_SETUP_PREFIX) && name.ends_with(ASSET_SETUP_SUFFIX) {
+            setup_url = Some(url);
+            break;
         }
     }
 
-    let exe_url = exe_url.ok_or_else(|| {
-        format!("Latest release ({tag}) does not include '{ASSET_EXE_NAME}'.")
-    })?;
-    let checksums_url = checksums_url.ok_or_else(|| {
-        format!("Latest release ({tag}) does not include '{ASSET_CHECKSUMS_NAME}'.")
+    let setup_url = setup_url.ok_or_else(|| {
+        format!(
+            "Latest release ({tag}) does not include a '{ASSET_SETUP_PREFIX}<version>{ASSET_SETUP_SUFFIX}' installer."
+        )
     })?;
 
     Ok(UpdateInfo {
         tag,
-        exe_url,
-        checksums_url,
+        setup_url,
         notes,
     })
 }
@@ -389,53 +285,48 @@ pub fn check_for_updates(current_version: &str) -> Result<UpdateCheckOutcome, St
     }
 }
 
-/// Downloads the release `.exe` and `SHA256SUMS.txt`, verifies SHA-256, swaps binaries, and relaunches.
-pub fn download_verify_and_install(info: &UpdateInfo) -> Result<(), String> {
-    let checksum_bytes = http_get_bytes(&info.checksums_url, MAX_METADATA_BYTES, false)?;
-    let checksum_text = String::from_utf8(checksum_bytes)
-        .map_err(|_| "SHA256SUMS.txt is not valid UTF-8.".to_string())?;
-    let expected_hash = parse_sha256sums(&checksum_text, ASSET_EXE_NAME)
-        .ok_or_else(|| format!("Checksum for '{ASSET_EXE_NAME}' not found in SHA256SUMS.txt."))?;
-
-    let exe_bytes = http_get_bytes(&info.exe_url, MAX_EXE_BYTES, false)?;
-    let actual_hash = sha256_hex(&exe_bytes);
-    if actual_hash != expected_hash {
-        return Err(format!(
-            "SHA-256 verification failed (expected {expected_hash}, got {actual_hash}). Update aborted."
-        ));
-    }
-
-    let current_exe = std::env::current_exe()
-        .map_err(|e| format!("Could not locate current executable: {e}"))?;
-    swap_binary_files(&current_exe, &exe_bytes)?;
-
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    std::process::Command::new(&current_exe)
-        .args(&args)
-        .spawn()
-        .map_err(|e| format!("Update installed, but relaunch failed: {e}"))?;
-
-    Ok(())
+/// Path of the relaunch flag consumed by the installer's `[Run]` entry
+/// (see `installer/windows.iss`). Must match the script exactly.
+fn relaunch_flag_path() -> Result<PathBuf, String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| "LOCALAPPDATA is not set; cannot stage the self-update.".to_string())?;
+    Ok(base.join("Passkey Vault").join("relaunch.flag"))
 }
 
-fn swap_binary_files(current_exe: &std::path::Path, new_bytes: &[u8]) -> Result<(), String> {
-    let new_path = suffixed_path(current_exe, ".new");
-    let old_path = suffixed_path(current_exe, ".old");
+/// Downloads the release installer, drops the relaunch flag, and runs it
+/// silently with `/VERYSILENT`.
+///
+/// The caller is expected to exit the process once this returns `Ok` (the
+/// update modal's background poll does so); the installer replaces the app
+/// and then relaunches it using the flag written here.
+pub fn download_setup_and_install(info: &UpdateInfo) -> Result<(), String> {
+    let setup_bytes = http_get_bytes(&info.setup_url, MAX_SETUP_BYTES, false)?;
 
-    std::fs::write(&new_path, new_bytes)
-        .map_err(|e| format!("Could not write staged update: {e}"))?;
-    let _ = std::fs::remove_file(&old_path);
+    let setup_path = std::env::temp_dir().join(format!(
+        "passkey-vault-setup-{}-{}.exe",
+        info.tag.trim_start_matches(['v', 'V']),
+        std::process::id()
+    ));
+    std::fs::write(&setup_path, &setup_bytes)
+        .map_err(|e| format!("Could not stage the installer in temp: {e}"))?;
 
-    if let Err(e) = std::fs::rename(current_exe, &old_path) {
-        let _ = std::fs::remove_file(&new_path);
-        return Err(format!("Could not prepare current executable for swap: {e}"));
+    let flag = relaunch_flag_path()?;
+    if let Some(dir) = flag.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Could not create the app-data folder: {e}"))?;
     }
+    std::fs::write(&flag, b"1")
+        .map_err(|e| format!("Could not write the relaunch flag: {e}"))?;
 
-    if let Err(e) = std::fs::rename(&new_path, current_exe) {
-        let _ = std::fs::rename(&old_path, current_exe);
-        let _ = std::fs::remove_file(&new_path);
-        return Err(format!("Could not install new executable: {e}"));
-    }
+    std::process::Command::new(&setup_path)
+        .args(["/VERYSILENT", "/NORESTART"])
+        .spawn()
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&setup_path);
+            let _ = std::fs::remove_file(&flag);
+            format!("Could not start the installer: {e}")
+        })?;
 
     Ok(())
 }
@@ -717,84 +608,31 @@ mod tests {
     }
 
     #[test]
-    fn sha256_matches_nist_vectors() {
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-    }
-
-    #[test]
-    fn parse_sha256sums_extracts_matching_asset_digest() {
-        let txt = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  other.exe\n\
-                   ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789 *passkey-vault.exe\n";
-        assert_eq!(
-            parse_sha256sums(txt, "passkey-vault.exe").as_deref(),
-            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
-        );
-        assert_eq!(parse_sha256sums("badhash passkey-vault.exe", "passkey-vault.exe"), None);
-    }
-
-    #[test]
-    fn parse_release_json_extracts_urls_and_rejects_insecure_or_incomplete() {
+    fn parse_release_json_extracts_setup_url_and_rejects_insecure_or_incomplete() {
         let sample = r#"{
-            "tag_name": "v0.2.0",
-            "html_url": "https://github.com/boydovid/passkey-vault/releases/tag/v0.2.0",
+            "tag_name": "v1.1.0",
+            "html_url": "https://github.com/boydovid/passkey-vault/releases/tag/v1.1.0",
             "body": "Fixed bugs\nand added \"updates\".",
             "assets": [
                 {
-                    "name": "passkey-vault.exe",
-                    "browser_download_url": "https://github.com/boydovid/passkey-vault/releases/download/v0.2.0/passkey-vault.exe"
-                },
-                {
-                    "name": "SHA256SUMS.txt",
-                    "browser_download_url": "https://github.com/boydovid/passkey-vault/releases/download/v0.2.0/SHA256SUMS.txt"
+                    "name": "PasskeyVault-1.1.0-Setup.exe",
+                    "browser_download_url": "https://github.com/boydovid/passkey-vault/releases/download/v1.1.0/PasskeyVault-1.1.0-Setup.exe"
                 }
             ]
         }"#;
 
         let info = parse_release_json(sample).unwrap();
-        assert_eq!(info.tag, "v0.2.0");
+        assert_eq!(info.tag, "v1.1.0");
         assert!(info.notes.contains("\"updates\""));
-        assert!(info.exe_url.ends_with("/passkey-vault.exe"));
-        assert!(info.checksums_url.ends_with("/SHA256SUMS.txt"));
+        assert!(info.setup_url.ends_with("/PasskeyVault-1.1.0-Setup.exe"));
 
         let insecure = sample.replace("https://github.com/boydovid/passkey-vault/releases/download", "http://github.com/boydovid/passkey-vault/releases/download");
         assert!(parse_release_json(&insecure).is_err());
 
-        let missing_sums = r#"{
-            "tag_name": "v0.2.0",
-            "html_url": "https://github.com/boydovid/passkey-vault/releases/tag/v0.2.0",
+        let no_installer = r#"{
+            "tag_name": "v1.1.0",
             "assets": [{ "name": "passkey-vault.exe", "browser_download_url": "https://example.com/a.exe" }]
         }"#;
-        assert!(parse_release_json(missing_sums).is_err());
-    }
-
-    #[test]
-    fn swap_binary_files_replaces_and_preserves_old() {
-        let dir = std::env::temp_dir().join(format!("passkey_vault_swap_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("passkey-vault.exe");
-        std::fs::write(&exe, b"old-binary").unwrap();
-
-        swap_binary_files(&exe, b"new-binary").unwrap();
-
-        assert_eq!(std::fs::read(&exe).unwrap(), b"new-binary");
-        assert_eq!(
-            std::fs::read(suffixed_path(&exe, ".old")).unwrap(),
-            b"old-binary"
-        );
-        assert!(!suffixed_path(&exe, ".new").exists());
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(parse_release_json(no_installer).is_err());
     }
 }

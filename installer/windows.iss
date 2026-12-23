@@ -8,7 +8,7 @@
 #define MyAppName "Passkey Vault"
 #define MyAppExeName "passkey-vault.exe"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.1"
+  #define MyAppVersion "1.0.0"
 #endif
 #define MyAppPublisher "boydovid"
 #define MyAppURL "https://github.com/boydovid/passkey-vault"
@@ -25,8 +25,9 @@ AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}/releases
 
-; Per-user install, no admin: the in-app self-updater swaps the .exe in
-; place (std::env::current_exe), so the install dir must stay user-writable.
+; Per-user install, no admin: the in-app self-updater downloads this very
+; Setup.exe and re-runs it with /VERYSILENT, so every upgrade flows through
+; this script and the uninstall entry can never drift out of date.
 DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
@@ -45,7 +46,9 @@ LicenseFile=..\LICENSE
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
-; Ask Windows to close a running instance before replacing files.
+; Ask Windows (Restart Manager) to close a running instance before replacing
+; files — the safety net for manual upgrade runs. The in-app self-updater
+; always exits before spawning Setup.exe, so silent upgrades never hit this.
 CloseApplications=yes
 
 WizardStyle=modern
@@ -74,8 +77,23 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+; Silent self-upgrades set a relaunch flag; pick it up here so the upgraded
+; app starts again on its own.
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall; Check: NeedsRelaunch
+
+[Code]
+{ The in-app self-updater drops this flag before spawning Setup.exe; the
+  Run entry above consumes it to relaunch the app after a silent upgrade. }
+function NeedsRelaunch: Boolean;
+var
+  FlagPath: String;
+begin
+  FlagPath := AddBackslash(GetEnv('LOCALAPPDATA')) + 'Passkey Vault\relaunch.flag';
+  Result := FileExists(FlagPath);
+  if Result then
+    DeleteFile(FlagPath);
+end;
 
 [UninstallDelete]
-; Sweep anything left in the app dir (e.g. old .exe.<ext> files renamed by
-; the self-updater) so uninstall leaves no orphans behind.
+; Sweep anything left in the app dir so uninstall leaves no orphans behind.
 Type: filesandordirs; Name: "{app}"

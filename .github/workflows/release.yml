@@ -23,13 +23,6 @@ jobs:
       - name: Build release executable
         run: cargo build --release
 
-      - name: Generate SHA256SUMS.txt
-        shell: pwsh
-        run: |
-          $exe = "target/release/passkey-vault.exe"
-          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  passkey-vault.exe" | Set-Content -Path "target/release/SHA256SUMS.txt" -Encoding ASCII
-
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
 
@@ -44,6 +37,4 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            target/release/passkey-vault.exe
-            target/release/SHA256SUMS.txt
             target/installer/PasskeyVault-*-Setup.exe
