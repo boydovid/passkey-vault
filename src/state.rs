@@ -83,7 +83,10 @@ pub enum BgEvent {
         result: Result<Vec<Passkey>, String>,
         post_success_toast: Option<String>,
     },
-    DeleteFailed(String),
+    DeleteFailed {
+        error: String,
+        refreshed: Option<Result<Vec<Passkey>, String>>,
+    },
     UpdateChecked(Result<UpdateCheckOutcome, String>),
     UpdateInstallResult(Result<(), String>),
 }
@@ -232,9 +235,12 @@ impl AppState {
                 } => {
                     self.apply_refresh_result(result, post_success_toast);
                 }
-                BgEvent::DeleteFailed(err) => {
+                BgEvent::DeleteFailed { error, refreshed } => {
                     self.loading = false;
-                    self.set_toast(BannerKind::Error, err);
+                    if let Some(res) = refreshed {
+                        self.apply_refresh_result(res, None);
+                    }
+                    self.set_toast(BannerKind::Error, error);
                 }
                 BgEvent::UpdateChecked(res) => {
                     self.checking_updates = false;
@@ -513,38 +519,53 @@ impl AppState {
         self.copied_until = None;
     }
 
-    pub fn select_next(&mut self) {
+    fn displayed_ids(&self) -> Vec<Vec<u8>> {
         let visible = self.visible_passkeys();
-        if visible.is_empty() {
+        if self.group_by_domain {
+            Self::grouped_passkeys(&visible)
+                .into_iter()
+                .flat_map(|(_, items)| items.into_iter().map(|p| p.credential_id.clone()))
+                .collect()
+        } else {
+            visible
+                .into_iter()
+                .map(|p| p.credential_id.clone())
+                .collect()
+        }
+    }
+
+    pub fn select_next(&mut self) {
+        let ids = self.displayed_ids();
+        if ids.is_empty() {
             self.selected_id = None;
             return;
         }
         let next_idx = match &self.selected_id {
-            Some(sel) => visible
+            Some(sel) => ids
                 .iter()
-                .position(|p| &p.credential_id == sel)
-                .map(|i| (i + 1).min(visible.len() - 1))
+                .position(|id| id == sel)
+                .map(|i| (i + 1).min(ids.len() - 1))
                 .unwrap_or(0),
             None => 0,
         };
-        self.select(visible[next_idx].credential_id.clone());
+        self.select(ids[next_idx].clone());
     }
 
     pub fn select_prev(&mut self) {
-        let visible = self.visible_passkeys();
-        if visible.is_empty() {
+        let ids = self.displayed_ids();
+        if ids.is_empty() {
             self.selected_id = None;
             return;
         }
         let prev_idx = match &self.selected_id {
-            Some(sel) => visible
+            Some(sel) => ids
                 .iter()
-                .position(|p| &p.credential_id == sel)
+                .position(|id| id == sel)
                 .map(|i| i.saturating_sub(1))
                 .unwrap_or(0),
             None => 0,
         };
-        self.select(visible[prev_idx].credential_id.clone());
+        self.select(ids[prev_idx].clone());
     }
 
     pub fn toggle_bulk_mode(&mut self) {
@@ -591,6 +612,9 @@ impl AppState {
     }
 
     pub fn confirm_delete(&mut self) {
+        if self.loading {
+            return;
+        }
         let Some(target) = self.pending_delete.take() else {
             return;
         };
@@ -619,11 +643,19 @@ impl AppState {
             let store = Arc::clone(&self.store);
             let tx = self.bg_tx.clone();
             std::thread::spawn(move || {
+                let mut deleted_any = false;
                 for id in &ids {
-                    if let Err(err) = store.delete(id) {
-                        let _ = tx.send(BgEvent::DeleteFailed(err));
-                        waker();
-                        return;
+                    match store.delete(id) {
+                        Ok(()) => deleted_any = true,
+                        Err(err) => {
+                            let refreshed = if deleted_any { Some(store.list()) } else { None };
+                            let _ = tx.send(BgEvent::DeleteFailed {
+                                error: err,
+                                refreshed,
+                            });
+                            waker();
+                            return;
+                        }
                     }
                 }
                 let result = store.list();
@@ -636,10 +668,18 @@ impl AppState {
             return;
         }
 
+        let mut deleted_any = false;
         for id in &ids {
-            if let Err(err) = self.store.delete(id) {
-                self.set_toast(BannerKind::Error, err);
-                return;
+            match self.store.delete(id) {
+                Ok(()) => deleted_any = true,
+                Err(err) => {
+                    if deleted_any {
+                        let res = self.store.list();
+                        self.apply_refresh_result(res, None);
+                    }
+                    self.set_toast(BannerKind::Error, err);
+                    return;
+                }
             }
         }
         let res = self.store.list();
@@ -911,11 +951,9 @@ mod tests {
         );
 
         let info = UpdateInfo {
-            version: "0.2.0".into(),
             tag: "v0.2.0".into(),
             exe_url: "https://example.com/passkey-vault.exe".into(),
             checksums_url: "https://example.com/SHA256SUMS.txt".into(),
-            release_url: "https://example.com/release".into(),
             notes: "New release".into(),
         };
         s.checking_updates = true;
@@ -937,5 +975,83 @@ mod tests {
             s.toast.as_ref().map(|t| (t.kind, t.message.as_str())),
             Some((BannerKind::Error, "network error"))
         );
+    }
+
+    #[test]
+    fn confirm_delete_ignored_while_loading() {
+        let mut s = AppState::new(Arc::new(DemoStore::new()));
+        s.request_delete();
+        s.loading = true;
+        s.confirm_delete();
+        assert_eq!(s.passkeys.len(), 6);
+        assert!(s.pending_delete.is_some());
+    }
+
+    struct PartialFailStore {
+        items: std::sync::Mutex<Vec<Passkey>>,
+        fail_id: Vec<u8>,
+    }
+
+    impl PasskeyStore for PartialFailStore {
+        fn list(&self) -> Result<Vec<Passkey>, String> {
+            Ok(self.items.lock().unwrap().clone())
+        }
+        fn delete(&self, credential_id: &[u8]) -> Result<(), String> {
+            if credential_id == self.fail_id.as_slice() {
+                return Err("second delete failed".into());
+            }
+            self.items
+                .lock()
+                .unwrap()
+                .retain(|p| p.credential_id.as_slice() != credential_id);
+            Ok(())
+        }
+        fn is_demo(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn partial_bulk_delete_failure_refreshes_remaining_items_and_shows_error() {
+        let store = Arc::new(PartialFailStore {
+            items: std::sync::Mutex::new(vec![
+                pk(1, "a.com", "u1", true, true),
+                pk(2, "b.com", "u2", true, true),
+            ]),
+            fail_id: vec![2],
+        });
+        let mut s = AppState::new(store);
+        s.toggle_bulk_mode();
+        s.toggle_bulk_item(vec![1]);
+        s.toggle_bulk_item(vec![2]);
+        s.request_bulk_delete();
+        s.confirm_delete();
+
+        assert_eq!(s.passkeys.len(), 1);
+        assert_eq!(s.passkeys[0].credential_id, vec![2]);
+        assert_eq!(s.bulk_selected, vec![vec![2]]);
+        assert_eq!(
+            s.toast.as_ref().map(|t| (t.kind, t.message.as_str())),
+            Some((BannerKind::Error, "second delete failed"))
+        );
+    }
+
+    #[test]
+    fn grouped_navigation_matches_displayed_order_with_domain_desc() {
+        let store = Arc::new(MockStore {
+            list_results: std::sync::Mutex::new(vec![Ok(vec![
+                pk(1, "a.com", "u1", true, true),
+                pk(2, "b.com", "u2", true, true),
+            ])]),
+            delete_result: Ok(()),
+        });
+        let mut s = AppState::new(store);
+        s.cycle_sort(); // DomainDesc: b.com first in flat, but grouped is always A-Z (a.com then b.com)
+        s.group_by_domain = true;
+        s.select(vec![1]); // a.com
+        s.select_next();
+        assert_eq!(s.selected_id, Some(vec![2]));
+        s.select_prev();
+        assert_eq!(s.selected_id, Some(vec![1]));
     }
 }

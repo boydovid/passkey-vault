@@ -115,9 +115,12 @@ fn copy_text(s: &mut AppState, field: CopiedField, value: String) {
 }
 
 fn on_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.app_menu_open && ev.key == Key::Escape {
-        s.app_menu_open = false;
-        return true;
+    if s.app_menu_open {
+        if ev.key == Key::Escape {
+            s.app_menu_open = false;
+            return true;
+        }
+        return false;
     }
     if s.available_update.is_some() {
         if ev.key == Key::Escape {
@@ -242,21 +245,24 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         );
         if s.drawer_open {
             let drawer_w = (vw - 44.0).clamp(260.0, 320.0);
-            workspace = workspace.child(
-                el().key("drawer-scrim")
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .fill(Color::BLACK.alpha(0.55))
-                    .on_press(|s: &mut AppState| s.drawer_open = false)
-                    .child(
-                        row()
-                            .w_full()
-                            .h_full()
-                            .child(sidebar(s, p, &visible, true, drawer_w))
-                            .child(el().w(1.0).h_full().fill(p.border_strong)),
-                    ),
-            );
+            workspace = workspace
+                .child(
+                    el().key("drawer-scrim")
+                        .absolute(drawer_w, 0.0)
+                        .w((vw - drawer_w).max(0.0))
+                        .h_full()
+                        .fill(Color::BLACK.alpha(0.55))
+                        .on_press(|s: &mut AppState| s.drawer_open = false),
+                )
+                .child(
+                    row()
+                        .key("drawer-panel")
+                        .absolute(0.0, 0.0)
+                        .h_full()
+                        .on_press(|_: &mut AppState| {})
+                        .child(sidebar(s, p, &visible, true, drawer_w))
+                        .child(el().w(1.0).h_full().fill(p.border_strong)),
+                );
         }
     } else if s.sidebar_open {
         workspace = workspace
@@ -568,6 +574,7 @@ fn app_menu_popover(s: &AppState, p: Palette, insets: ChromeInsets, is_compact: 
         .radius(12.0)
         .fill(p.surface_elevated)
         .border(1.0, p.border_strong)
+        .on_press(|_: &mut AppState| {})
         .child(header)
         .child(el().w_full().h(1.0).fill(p.border))
         .child(refresh_item)

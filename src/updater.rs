@@ -11,11 +11,9 @@ const MAX_EXE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateInfo {
-    pub version: String,
     pub tag: String,
     pub exe_url: String,
     pub checksums_url: String,
-    pub release_url: String,
     pub notes: String,
 }
 
@@ -152,9 +150,6 @@ pub fn parse_sha256sums(content: &str, asset_name: &str) -> Option<String> {
 pub fn parse_release_json(json: &str) -> Result<UpdateInfo, String> {
     let tag = extract_top_string(json, "tag_name")
         .ok_or_else(|| "Release metadata is missing 'tag_name'.".to_string())?;
-    let release_url = extract_top_string(json, "html_url")
-        .filter(|u| u.starts_with("https://"))
-        .ok_or_else(|| "Release metadata is missing a valid HTTPS 'html_url'.".to_string())?;
     let notes = extract_top_string(json, "body").unwrap_or_default();
 
     let assets_slice = extract_top_array(json, "assets")
@@ -187,13 +182,10 @@ pub fn parse_release_json(json: &str) -> Result<UpdateInfo, String> {
         format!("Latest release ({tag}) does not include '{ASSET_CHECKSUMS_NAME}'.")
     })?;
 
-    let version = tag.trim_start_matches(['v', 'V']).to_string();
     Ok(UpdateInfo {
-        version,
         tag,
         exe_url,
         checksums_url,
-        release_url,
         notes,
     })
 }
@@ -415,29 +407,35 @@ pub fn download_verify_and_install(info: &UpdateInfo) -> Result<(), String> {
 
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("Could not locate current executable: {e}"))?;
-    let new_path = suffixed_path(&current_exe, ".new");
-    let old_path = suffixed_path(&current_exe, ".old");
-
-    std::fs::write(&new_path, &exe_bytes)
-        .map_err(|e| format!("Could not write staged update: {e}"))?;
-    let _ = std::fs::remove_file(&old_path);
-
-    if let Err(e) = std::fs::rename(&current_exe, &old_path) {
-        let _ = std::fs::remove_file(&new_path);
-        return Err(format!("Could not prepare current executable for swap: {e}"));
-    }
-
-    if let Err(e) = std::fs::rename(&new_path, &current_exe) {
-        let _ = std::fs::rename(&old_path, &current_exe);
-        let _ = std::fs::remove_file(&new_path);
-        return Err(format!("Could not install new executable: {e}"));
-    }
+    swap_binary_files(&current_exe, &exe_bytes)?;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     std::process::Command::new(&current_exe)
         .args(&args)
         .spawn()
         .map_err(|e| format!("Update installed, but relaunch failed: {e}"))?;
+
+    Ok(())
+}
+
+fn swap_binary_files(current_exe: &std::path::Path, new_bytes: &[u8]) -> Result<(), String> {
+    let new_path = suffixed_path(current_exe, ".new");
+    let old_path = suffixed_path(current_exe, ".old");
+
+    std::fs::write(&new_path, new_bytes)
+        .map_err(|e| format!("Could not write staged update: {e}"))?;
+    let _ = std::fs::remove_file(&old_path);
+
+    if let Err(e) = std::fs::rename(current_exe, &old_path) {
+        let _ = std::fs::remove_file(&new_path);
+        return Err(format!("Could not prepare current executable for swap: {e}"));
+    }
+
+    if let Err(e) = std::fs::rename(&new_path, current_exe) {
+        let _ = std::fs::rename(&old_path, current_exe);
+        let _ = std::fs::remove_file(&new_path);
+        return Err(format!("Could not install new executable: {e}"));
+    }
 
     Ok(())
 }
@@ -683,6 +681,25 @@ mod winhttp {
 
         Ok(out)
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::parse_https_url;
+
+        #[test]
+        fn parse_https_url_validates_scheme_host_port_and_path() {
+            assert_eq!(
+                parse_https_url("https://api.github.com/repos/a/b"),
+                Ok(("api.github.com", 443, "/repos/a/b"))
+            );
+            assert_eq!(
+                parse_https_url("https://example.com:8443"),
+                Ok(("example.com", 8443, "/"))
+            );
+            assert!(parse_https_url("http://example.com/a").is_err());
+            assert!(parse_https_url("https:///a").is_err());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -745,7 +762,6 @@ mod tests {
         }"#;
 
         let info = parse_release_json(sample).unwrap();
-        assert_eq!(info.version, "0.2.0");
         assert_eq!(info.tag, "v0.2.0");
         assert!(info.notes.contains("\"updates\""));
         assert!(info.exe_url.ends_with("/passkey-vault.exe"));
@@ -760,5 +776,25 @@ mod tests {
             "assets": [{ "name": "passkey-vault.exe", "browser_download_url": "https://example.com/a.exe" }]
         }"#;
         assert!(parse_release_json(missing_sums).is_err());
+    }
+
+    #[test]
+    fn swap_binary_files_replaces_and_preserves_old() {
+        let dir = std::env::temp_dir().join(format!("passkey_vault_swap_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("passkey-vault.exe");
+        std::fs::write(&exe, b"old-binary").unwrap();
+
+        swap_binary_files(&exe, b"new-binary").unwrap();
+
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new-binary");
+        assert_eq!(
+            std::fs::read(suffixed_path(&exe, ".old")).unwrap(),
+            b"old-binary"
+        );
+        assert!(!suffixed_path(&exe, ".new").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
