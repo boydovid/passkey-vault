@@ -47,6 +47,21 @@ cargo build --release
 
 The compiled binary is written to `target\release\passkey-vault.exe`.
 
+### Building the installer
+
+The Windows installer is built with [Inno Setup](https://jrsoftware.org/isinfo.php) from [installer/windows.iss](installer/windows.iss). It installs per-user (no admin) into `%LOCALAPPDATA%\Programs\Passkey Vault`, which keeps the install directory user-writable so the in-app self-updater can swap the `.exe` in place.
+
+```powershell
+# After `cargo build --release`, with Inno Setup installed:
+& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\windows.iss
+```
+
+The installer is written to `target\installer\PasskeyVault-<version>-Setup.exe`.
+
 ## Releasing
 
-Pushing a version tag (`v*`, e.g. `v0.2.0`) triggers [release.yml](.github/workflows/release.yml) on `windows-latest`, which runs `cargo test`, builds `passkey-vault.exe`, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
+Pushing a version tag (`v*`, e.g. `v0.2.0`) triggers [release.yml](.github/workflows/release.yml) on `windows-latest`, which runs `cargo test`, builds `passkey-vault.exe`, generates `SHA256SUMS.txt`, builds the Inno Setup installer, and publishes all three to a GitHub Release:
+
+- `passkey-vault.exe` — bare binary (used by the in-app self-updater together with `SHA256SUMS.txt`)
+- `SHA256SUMS.txt` — SHA-256 checksum the self-updater verifies before swapping the `.exe`
+- `PasskeyVault-<version>-Setup.exe` — the Windows installer

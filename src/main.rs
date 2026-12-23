@@ -1,4 +1,5 @@
 //! Passkey Vault — Native Windows desktop passkey viewer built with Rune and Win32 WebAuthn.
+#![windows_subsystem = "windows"]
 
 mod backend;
 mod icons;

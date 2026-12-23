@@ -30,6 +30,15 @@ jobs:
           $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  passkey-vault.exe" | Set-Content -Path "target/release/SHA256SUMS.txt" -Encoding ASCII
 
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\windows.iss "/DMyAppVersion=$version"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -37,3 +46,4 @@ jobs:
           files: |
             target/release/passkey-vault.exe
             target/release/SHA256SUMS.txt
+            target/installer/PasskeyVault-*-Setup.exe

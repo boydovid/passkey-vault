@@ -1,8 +1,11 @@
 [package]
 name = "passkey-vault"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Native Windows desktop passkey viewer built with Rune and Win32 WebAuthn"
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
