@@ -1,0 +1,52 @@
+# Passkey Vault
+
+A native Windows desktop passkey viewer and manager built with Rust, [Rune](https://github.com/anomalyco/rune), and the Win32 Windows Hello WebAuthn API (`webauthn.dll`).
+
+## Features
+
+- **Inspect Windows Hello passkeys:** View Relying Party domain, username, display name, sync status (`Synced` / `Device-only`), removability, and Base64URL / Hex cryptographic IDs.
+- **Search, Filter, Sort & Group:** Filter by `All`, `Synced`, or `Device`, sort by domain/account/sync status, and group credentials by domain.
+- **Single & Bulk Delete:** 2-step confirmation modal for removable credentials; non-removable credentials are protected.
+- **Responsive Shell:** Connected sidebar + floating island layout that collapses into a slide-over drawer on narrow windows.
+- **Dark & Light Modes:** Switchable from the App Icon Dropdown.
+- **In-App Self-Updater:** Checks `boydovid/passkey-vault` GitHub Releases, verifies `SHA256SUMS.txt`, swaps the `.exe`, and relaunches.
+
+## Usage
+
+```powershell
+# Launch with live Windows Hello passkeys
+.\passkey-vault.exe
+
+# Launch with sample demo passkeys
+.\passkey-vault.exe --demo
+
+# Print passkey count to terminal
+.\passkey-vault.exe --list-count
+.\passkey-vault.exe --demo --list-count
+```
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl + F` | Focus search |
+| `Ctrl + B` | Toggle sidebar / drawer |
+| `Up / Down` | Select previous / next passkey |
+| `Ctrl + Shift + C` | Copy Credential ID |
+| `F5` | Refresh passkeys |
+| `Delete` | Delete selected passkey(s) |
+| `?` | Show keyboard shortcuts |
+| `Escape` | Close modal, dropdown, drawer, or search |
+
+## Building from Source
+
+```powershell
+cargo test
+cargo build --release
+```
+
+The compiled binary is written to `target\release\passkey-vault.exe`.
+
+## Releasing
+
+Pushing a version tag (`v*`, e.g. `v0.2.0`) triggers [release.yml](.github/workflows/release.yml) on `windows-latest`, which runs `cargo test`, builds `passkey-vault.exe`, generates `SHA256SUMS.txt`, and publishes a GitHub Release.

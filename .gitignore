@@ -1,0 +1,6 @@
+/target
+*.old
+*.new
+*.pdb
+.DS_Store
+Thumbs.db

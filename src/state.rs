@@ -1,0 +1,941 @@
+//! Application state, async background dispatch, sorting, bulk selection, and 2-step delete.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use rune::{TextEdit, Waker};
+
+use crate::backend::{Passkey, PasskeyStore, encode_base64url, encode_hex};
+use crate::updater::{UpdateCheckOutcome, UpdateInfo};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterKind {
+    All,
+    Synced,
+    DeviceOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortKind {
+    DomainAsc,
+    DomainDesc,
+    AccountAsc,
+    SyncedFirst,
+}
+
+impl SortKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SortKind::DomainAsc => "Domain A–Z",
+            SortKind::DomainDesc => "Domain Z–A",
+            SortKind::AccountAsc => "Account A–Z",
+            SortKind::SyncedFirst => "Synced first",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            SortKind::DomainAsc => SortKind::DomainDesc,
+            SortKind::DomainDesc => SortKind::AccountAsc,
+            SortKind::AccountAsc => SortKind::SyncedFirst,
+            SortKind::SyncedFirst => SortKind::DomainAsc,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodingKind {
+    Base64Url,
+    Hex,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BannerKind {
+    Success,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopiedField {
+    Domain,
+    Username,
+    DisplayName,
+    CredentialId,
+    UserHandle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingDelete {
+    Single(Vec<u8>),
+    Bulk(Vec<Vec<u8>>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Toast {
+    pub kind: BannerKind,
+    pub message: String,
+    pub expires_at: Option<Instant>,
+}
+
+pub enum BgEvent {
+    Refreshed {
+        result: Result<Vec<Passkey>, String>,
+        post_success_toast: Option<String>,
+    },
+    DeleteFailed(String),
+    UpdateChecked(Result<UpdateCheckOutcome, String>),
+    UpdateInstallResult(Result<(), String>),
+}
+
+pub struct AppState {
+    pub store: Arc<dyn PasskeyStore>,
+    pub passkeys: Vec<Passkey>,
+    pub search: TextEdit,
+    pub filter: FilterKind,
+    pub sort: SortKind,
+    pub group_by_domain: bool,
+    pub sidebar_open: bool,
+    pub drawer_open: bool,
+    pub loading: bool,
+    pub bulk_mode: bool,
+    pub bulk_selected: Vec<Vec<u8>>,
+    pub app_menu_open: bool,
+    pub checking_updates: bool,
+    pub available_update: Option<UpdateInfo>,
+    pub installing_update: bool,
+    pub show_shortcuts: bool,
+    pub selected_id: Option<Vec<u8>>,
+    pub encoding: EncodingKind,
+    pub pending_delete: Option<PendingDelete>,
+    pub dark_mode: bool,
+    pub toast: Option<Toast>,
+    pub copied_field: Option<CopiedField>,
+    pub copied_until: Option<Instant>,
+    waker: Option<Waker>,
+    bg_tx: mpsc::Sender<BgEvent>,
+    bg_rx: mpsc::Receiver<BgEvent>,
+}
+
+impl AppState {
+    pub fn new(store: Arc<dyn PasskeyStore>) -> Self {
+        let (bg_tx, bg_rx) = mpsc::channel();
+        let mut state = Self {
+            store,
+            passkeys: Vec::new(),
+            search: TextEdit::new(""),
+            filter: FilterKind::All,
+            sort: SortKind::DomainAsc,
+            group_by_domain: false,
+            sidebar_open: true,
+            drawer_open: false,
+            loading: false,
+            bulk_mode: false,
+            bulk_selected: Vec::new(),
+            app_menu_open: false,
+            checking_updates: false,
+            available_update: None,
+            installing_update: false,
+            show_shortcuts: false,
+            selected_id: None,
+            encoding: EncodingKind::Base64Url,
+            pending_delete: None,
+            dark_mode: true,
+            toast: None,
+            copied_field: None,
+            copied_until: None,
+            waker: None,
+            bg_tx,
+            bg_rx,
+        };
+        state.refresh();
+        state
+    }
+
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker);
+    }
+
+    pub fn start_refresh(&mut self) {
+        if self.loading {
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            self.refresh();
+            return;
+        };
+        self.loading = true;
+        self.pending_delete = None;
+        self.copied_field = None;
+        self.copied_until = None;
+        let store = Arc::clone(&self.store);
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let result = store.list();
+            let _ = tx.send(BgEvent::Refreshed {
+                result,
+                post_success_toast: None,
+            });
+            waker();
+        });
+    }
+
+    pub fn refresh(&mut self) -> bool {
+        self.pending_delete = None;
+        self.copied_field = None;
+        self.copied_until = None;
+        let res = self.store.list();
+        self.apply_refresh_result(res, None)
+    }
+
+    fn apply_refresh_result(
+        &mut self,
+        result: Result<Vec<Passkey>, String>,
+        post_success_toast: Option<String>,
+    ) -> bool {
+        self.loading = false;
+        match result {
+            Ok(list) => {
+                self.passkeys = list;
+                self.apply_sort();
+                self.bulk_selected.retain(|id| {
+                    self.passkeys
+                        .iter()
+                        .any(|p| &p.credential_id == id && p.removable)
+                });
+                if let Some(msg) = post_success_toast {
+                    self.set_toast(BannerKind::Success, msg);
+                } else {
+                    self.toast = None;
+                }
+                self.ensure_valid_selection();
+                true
+            }
+            Err(err) => {
+                self.passkeys.clear();
+                self.bulk_selected.clear();
+                self.selected_id = None;
+                self.set_toast(BannerKind::Error, err);
+                false
+            }
+        }
+    }
+
+    pub fn poll_background(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            changed = true;
+            match ev {
+                BgEvent::Refreshed {
+                    result,
+                    post_success_toast,
+                } => {
+                    self.apply_refresh_result(result, post_success_toast);
+                }
+                BgEvent::DeleteFailed(err) => {
+                    self.loading = false;
+                    self.set_toast(BannerKind::Error, err);
+                }
+                BgEvent::UpdateChecked(res) => {
+                    self.checking_updates = false;
+                    match res {
+                        Ok(UpdateCheckOutcome::UpToDate(v)) => {
+                            self.set_toast(
+                                BannerKind::Success,
+                                format!("Passkey Vault v{v} is up to date."),
+                            );
+                        }
+                        Ok(UpdateCheckOutcome::Available(info)) => {
+                            self.available_update = Some(info);
+                        }
+                        Err(err) => {
+                            self.set_toast(BannerKind::Error, err);
+                        }
+                    }
+                }
+                BgEvent::UpdateInstallResult(res) => {
+                    self.installing_update = false;
+                    match res {
+                        Ok(()) => std::process::exit(0),
+                        Err(err) => self.set_toast(BannerKind::Error, err),
+                    }
+                }
+            }
+        }
+
+        let now = Instant::now();
+        if let Some(until) = self.copied_until
+            && now >= until
+        {
+            self.copied_field = None;
+            self.copied_until = None;
+            changed = true;
+        }
+        if let Some(toast) = &self.toast
+            && let Some(exp) = toast.expires_at
+            && now >= exp
+        {
+            self.toast = None;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn start_check_updates(&mut self) {
+        if self.checking_updates || self.installing_update {
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            self.set_toast(
+                BannerKind::Success,
+                format!("Passkey Vault v{} is up to date.", env!("CARGO_PKG_VERSION")),
+            );
+            return;
+        };
+        self.checking_updates = true;
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = crate::updater::check_for_updates(env!("CARGO_PKG_VERSION"));
+            let _ = tx.send(BgEvent::UpdateChecked(res));
+            waker();
+        });
+    }
+
+    pub fn start_install_update(&mut self) {
+        if self.installing_update {
+            return;
+        }
+        let Some(info) = self.available_update.clone() else {
+            return;
+        };
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        self.installing_update = true;
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = crate::updater::download_verify_and_install(&info);
+            let _ = tx.send(BgEvent::UpdateInstallResult(res));
+            waker();
+        });
+    }
+
+    pub fn dismiss_update(&mut self) {
+        if !self.installing_update {
+            self.available_update = None;
+        }
+    }
+
+    pub fn set_toast(&mut self, kind: BannerKind, msg: String) {
+        let expires_at = if kind == BannerKind::Success {
+            Some(Instant::now() + Duration::from_millis(3500))
+        } else {
+            None
+        };
+        self.toast = Some(Toast {
+            kind,
+            message: msg,
+            expires_at,
+        });
+        if expires_at.is_some()
+            && let Some(waker) = self.waker.clone()
+        {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(3550));
+                waker();
+            });
+        }
+    }
+
+    pub fn mark_copied(&mut self, field: CopiedField) {
+        self.copied_field = Some(field);
+        self.copied_until = Some(Instant::now() + Duration::from_secs(2));
+        if let Some(waker) = self.waker.clone() {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(2050));
+                waker();
+            });
+        }
+    }
+
+    pub fn apply_sort(&mut self) {
+        let sort = self.sort;
+        self.passkeys.sort_by(|a, b| {
+            let empty_cmp = a.rp_id.is_empty().cmp(&b.rp_id.is_empty());
+            match sort {
+                SortKind::DomainAsc => empty_cmp
+                    .then_with(|| {
+                        a.rp_id
+                            .to_ascii_lowercase()
+                            .cmp(&b.rp_id.to_ascii_lowercase())
+                    })
+                    .then_with(|| {
+                        a.account_label()
+                            .to_ascii_lowercase()
+                            .cmp(&b.account_label().to_ascii_lowercase())
+                    }),
+                SortKind::DomainDesc => empty_cmp
+                    .then_with(|| {
+                        b.rp_id
+                            .to_ascii_lowercase()
+                            .cmp(&a.rp_id.to_ascii_lowercase())
+                    })
+                    .then_with(|| {
+                        a.account_label()
+                            .to_ascii_lowercase()
+                            .cmp(&b.account_label().to_ascii_lowercase())
+                    }),
+                SortKind::AccountAsc => a
+                    .account_label()
+                    .to_ascii_lowercase()
+                    .cmp(&b.account_label().to_ascii_lowercase())
+                    .then(empty_cmp)
+                    .then_with(|| {
+                        a.rp_id
+                            .to_ascii_lowercase()
+                            .cmp(&b.rp_id.to_ascii_lowercase())
+                    }),
+                SortKind::SyncedFirst => b
+                    .backed_up
+                    .cmp(&a.backed_up)
+                    .then(empty_cmp)
+                    .then_with(|| {
+                        a.rp_id
+                            .to_ascii_lowercase()
+                            .cmp(&b.rp_id.to_ascii_lowercase())
+                    })
+                    .then_with(|| {
+                        a.account_label()
+                            .to_ascii_lowercase()
+                            .cmp(&b.account_label().to_ascii_lowercase())
+                    }),
+            }
+        });
+    }
+
+    pub fn cycle_sort(&mut self) {
+        self.sort = self.sort.next();
+        self.apply_sort();
+    }
+
+    pub fn filter_counts(&self) -> (usize, usize, usize) {
+        let total = self.passkeys.len();
+        let synced = self.passkeys.iter().filter(|p| p.backed_up).count();
+        let device_only = total.saturating_sub(synced);
+        (total, synced, device_only)
+    }
+
+    pub fn clear_filters(&mut self) {
+        self.search = TextEdit::new("");
+        self.filter = FilterKind::All;
+        self.ensure_valid_selection();
+    }
+
+    pub fn visible_passkeys(&self) -> Vec<&Passkey> {
+        let q = self.search.text.trim().to_ascii_lowercase();
+        self.passkeys
+            .iter()
+            .filter(|p| match self.filter {
+                FilterKind::All => true,
+                FilterKind::Synced => p.backed_up,
+                FilterKind::DeviceOnly => !p.backed_up,
+            })
+            .filter(|p| {
+                if q.is_empty() {
+                    return true;
+                }
+                p.rp_id.to_ascii_lowercase().contains(&q)
+                    || p.rp_name.to_ascii_lowercase().contains(&q)
+                    || p.user_name.to_ascii_lowercase().contains(&q)
+                    || p.user_display_name.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    pub fn grouped_passkeys<'a>(visible: &[&'a Passkey]) -> Vec<(String, Vec<&'a Passkey>)> {
+        let mut groups: BTreeMap<(bool, String), Vec<&'a Passkey>> = BTreeMap::new();
+        for &p in visible {
+            let key = (p.rp_id.is_empty(), p.rp_id.to_ascii_lowercase());
+            groups.entry(key).or_default().push(p);
+        }
+        groups
+            .into_iter()
+            .map(|((is_empty, key), items)| {
+                let header = if is_empty {
+                    "Unknown domain".to_string()
+                } else {
+                    key
+                };
+                (header, items)
+            })
+            .collect()
+    }
+
+    pub fn selected_passkey(&self) -> Option<&Passkey> {
+        let id = self.selected_id.as_ref()?;
+        self.passkeys.iter().find(|p| &p.credential_id == id)
+    }
+
+    pub fn pending_delete_passkey(&self) -> Option<&Passkey> {
+        let Some(PendingDelete::Single(id)) = &self.pending_delete else {
+            return None;
+        };
+        self.passkeys.iter().find(|p| &p.credential_id == id)
+    }
+
+    pub fn pending_delete_count(&self) -> usize {
+        match &self.pending_delete {
+            Some(PendingDelete::Single(_)) => 1,
+            Some(PendingDelete::Bulk(ids)) => ids.len(),
+            None => 0,
+        }
+    }
+
+    pub fn select(&mut self, credential_id: Vec<u8>) {
+        if self.selected_id.as_ref() != Some(&credential_id) {
+            self.selected_id = Some(credential_id);
+            self.pending_delete = None;
+            self.copied_field = None;
+            self.copied_until = None;
+        }
+    }
+
+    pub fn ensure_valid_selection(&mut self) {
+        let visible = self.visible_passkeys();
+        if let Some(sel) = &self.selected_id
+            && visible.iter().any(|p| &p.credential_id == sel)
+        {
+            return;
+        }
+        self.selected_id = visible.first().map(|p| p.credential_id.clone());
+        self.pending_delete = None;
+        self.copied_field = None;
+        self.copied_until = None;
+    }
+
+    pub fn select_next(&mut self) {
+        let visible = self.visible_passkeys();
+        if visible.is_empty() {
+            self.selected_id = None;
+            return;
+        }
+        let next_idx = match &self.selected_id {
+            Some(sel) => visible
+                .iter()
+                .position(|p| &p.credential_id == sel)
+                .map(|i| (i + 1).min(visible.len() - 1))
+                .unwrap_or(0),
+            None => 0,
+        };
+        self.select(visible[next_idx].credential_id.clone());
+    }
+
+    pub fn select_prev(&mut self) {
+        let visible = self.visible_passkeys();
+        if visible.is_empty() {
+            self.selected_id = None;
+            return;
+        }
+        let prev_idx = match &self.selected_id {
+            Some(sel) => visible
+                .iter()
+                .position(|p| &p.credential_id == sel)
+                .map(|i| i.saturating_sub(1))
+                .unwrap_or(0),
+            None => 0,
+        };
+        self.select(visible[prev_idx].credential_id.clone());
+    }
+
+    pub fn toggle_bulk_mode(&mut self) {
+        self.bulk_mode = !self.bulk_mode;
+        self.bulk_selected.clear();
+        self.pending_delete = None;
+    }
+
+    pub fn is_bulk_selected(&self, id: &[u8]) -> bool {
+        self.bulk_selected.iter().any(|x| x.as_slice() == id)
+    }
+
+    pub fn toggle_bulk_item(&mut self, id: Vec<u8>) {
+        if !self
+            .passkeys
+            .iter()
+            .any(|p| p.credential_id == id && p.removable)
+        {
+            return;
+        }
+        if let Some(pos) = self.bulk_selected.iter().position(|x| x == &id) {
+            self.bulk_selected.remove(pos);
+        } else {
+            self.bulk_selected.push(id);
+        }
+    }
+
+    pub fn request_delete(&mut self) {
+        if self.selected_passkey().is_some_and(|pk| pk.removable)
+            && let Some(sel) = &self.selected_id
+        {
+            self.pending_delete = Some(PendingDelete::Single(sel.clone()));
+        }
+    }
+
+    pub fn request_bulk_delete(&mut self) {
+        if !self.bulk_selected.is_empty() {
+            self.pending_delete = Some(PendingDelete::Bulk(self.bulk_selected.clone()));
+        }
+    }
+
+    pub fn cancel_delete(&mut self) {
+        self.pending_delete = None;
+    }
+
+    pub fn confirm_delete(&mut self) {
+        let Some(target) = self.pending_delete.take() else {
+            return;
+        };
+
+        let (ids, success_msg) = match target {
+            PendingDelete::Single(id) => {
+                let label = self
+                    .passkeys
+                    .iter()
+                    .find(|p| p.credential_id == id)
+                    .map(|p| format!("{} ({})", p.rp_id, p.account_label()))
+                    .unwrap_or_else(|| "passkey".to_string());
+                (vec![id], format!("Deleted passkey for {label}"))
+            }
+            PendingDelete::Bulk(ids) => {
+                let count = ids.len();
+                (
+                    ids,
+                    format!("Deleted {count} passkey{}", if count == 1 { "" } else { "s" }),
+                )
+            }
+        };
+
+        if let Some(waker) = self.waker.clone() {
+            self.loading = true;
+            let store = Arc::clone(&self.store);
+            let tx = self.bg_tx.clone();
+            std::thread::spawn(move || {
+                for id in &ids {
+                    if let Err(err) = store.delete(id) {
+                        let _ = tx.send(BgEvent::DeleteFailed(err));
+                        waker();
+                        return;
+                    }
+                }
+                let result = store.list();
+                let _ = tx.send(BgEvent::Refreshed {
+                    result,
+                    post_success_toast: Some(success_msg),
+                });
+                waker();
+            });
+            return;
+        }
+
+        for id in &ids {
+            if let Err(err) = self.store.delete(id) {
+                self.set_toast(BannerKind::Error, err);
+                return;
+            }
+        }
+        let res = self.store.list();
+        self.apply_refresh_result(res, Some(success_msg));
+    }
+
+    pub fn format_bytes(&self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return "—".to_string();
+        }
+        match self.encoding {
+            EncodingKind::Base64Url => encode_base64url(bytes),
+            EncodingKind::Hex => encode_hex(bytes),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{DemoStore, domain_monogram};
+
+    #[test]
+    fn base64url_and_hex_encoding_work() {
+        assert_eq!(encode_base64url(b"hello"), "aGVsbG8");
+        assert_eq!(encode_hex(&[0x0f, 0xa0, 0xff]), "0fa0ff");
+        assert_eq!(domain_monogram("www.github.com"), "G");
+        assert_eq!(domain_monogram(""), "?");
+    }
+
+    #[test]
+    fn search_and_filter_narrow_passkeys() {
+        let mut s = AppState::new(Arc::new(DemoStore::new()));
+        assert_eq!(s.passkeys.len(), 6);
+        assert_eq!(s.visible_passkeys().len(), 6);
+        assert_eq!(s.filter_counts(), (6, 4, 2));
+
+        s.filter = FilterKind::DeviceOnly;
+        assert_eq!(s.visible_passkeys().len(), 2);
+
+        s.filter = FilterKind::All;
+        s.search = TextEdit::new("github");
+        assert_eq!(s.visible_passkeys().len(), 2);
+
+        s.search = TextEdit::new("octocat");
+        assert_eq!(s.visible_passkeys().len(), 1);
+
+        s.clear_filters();
+        assert_eq!(s.visible_passkeys().len(), 6);
+    }
+
+    #[test]
+    fn grouping_clusters_same_domain() {
+        let s = AppState::new(Arc::new(DemoStore::new()));
+        let groups = AppState::grouped_passkeys(&s.visible_passkeys());
+        let github = groups.iter().find(|(k, _)| k == "github.com").unwrap();
+        assert_eq!(github.1.len(), 2);
+    }
+
+    #[test]
+    fn delete_confirmation_binds_to_selected_and_updates_selection() {
+        let mut s = AppState::new(Arc::new(DemoStore::new()));
+        let first_id = s.selected_id.clone().unwrap();
+        s.request_delete();
+        assert_eq!(s.pending_delete, Some(PendingDelete::Single(first_id.clone())));
+
+        // Changing selection cancels any stale delete confirmation.
+        s.select_next();
+        assert!(s.pending_delete.is_none());
+        let second_id = s.selected_id.clone().unwrap();
+        assert_ne!(first_id, second_id);
+
+        s.request_delete();
+        s.confirm_delete();
+        assert_eq!(s.passkeys.len(), 5);
+        assert!(!s.passkeys.iter().any(|p| p.credential_id == second_id));
+    }
+
+    struct MockStore {
+        list_results: std::sync::Mutex<Vec<Result<Vec<Passkey>, String>>>,
+        delete_result: Result<(), String>,
+    }
+
+    impl PasskeyStore for MockStore {
+        fn list(&self) -> Result<Vec<Passkey>, String> {
+            let mut guard = self.list_results.lock().unwrap();
+            if guard.len() > 1 {
+                guard.remove(0)
+            } else {
+                guard[0].clone()
+            }
+        }
+        fn delete(&self, _credential_id: &[u8]) -> Result<(), String> {
+            self.delete_result.clone()
+        }
+        fn is_demo(&self) -> bool {
+            false
+        }
+    }
+
+    fn pk(id: u8, rp_id: &str, user_name: &str, backed_up: bool, removable: bool) -> Passkey {
+        Passkey {
+            credential_id: vec![id],
+            rp_id: rp_id.to_string(),
+            rp_name: rp_id.to_string(),
+            user_handle: vec![id],
+            user_name: user_name.to_string(),
+            user_display_name: String::new(),
+            backed_up,
+            removable,
+        }
+    }
+
+    #[test]
+    fn refresh_failure_clears_state_and_sets_error_toast() {
+        let store = Arc::new(MockStore {
+            list_results: std::sync::Mutex::new(vec![Err("win32 failed".into())]),
+            delete_result: Ok(()),
+        });
+        let s = AppState::new(store);
+        assert!(s.passkeys.is_empty());
+        assert!(s.selected_id.is_none());
+        assert_eq!(
+            s.toast.as_ref().map(|t| (t.kind, t.message.as_str())),
+            Some((BannerKind::Error, "win32 failed"))
+        );
+    }
+
+    #[test]
+    fn confirm_delete_preserves_error_on_delete_or_refresh_failure() {
+        let store_del_fail = Arc::new(MockStore {
+            list_results: std::sync::Mutex::new(vec![Ok(vec![pk(1, "a.com", "u", true, true)])]),
+            delete_result: Err("delete denied".into()),
+        });
+        let mut s = AppState::new(store_del_fail);
+        s.request_delete();
+        s.confirm_delete();
+        assert_eq!(
+            s.toast.as_ref().map(|t| (t.kind, t.message.as_str())),
+            Some((BannerKind::Error, "delete denied"))
+        );
+
+        let store_refresh_fail = Arc::new(MockStore {
+            list_results: std::sync::Mutex::new(vec![
+                Ok(vec![pk(1, "a.com", "u", true, true)]),
+                Err("reload failed".into()),
+            ]),
+            delete_result: Ok(()),
+        });
+        let mut s2 = AppState::new(store_refresh_fail);
+        s2.request_delete();
+        s2.confirm_delete();
+        assert_eq!(
+            s2.toast.as_ref().map(|t| (t.kind, t.message.as_str())),
+            Some((BannerKind::Error, "reload failed"))
+        );
+    }
+
+    #[test]
+    fn non_removable_passkey_ignores_request_delete_and_bulk_toggle() {
+        let store = Arc::new(MockStore {
+            list_results: std::sync::Mutex::new(vec![Ok(vec![pk(1, "a.com", "u", true, false)])]),
+            delete_result: Ok(()),
+        });
+        let mut s = AppState::new(store);
+        s.request_delete();
+        assert!(s.pending_delete.is_none());
+
+        s.toggle_bulk_mode();
+        s.toggle_bulk_item(vec![1]);
+        assert!(s.bulk_selected.is_empty());
+    }
+
+    #[test]
+    fn empty_rp_id_sorts_last_and_does_not_collide_with_unknown_domain() {
+        let store = Arc::new(MockStore {
+            list_results: std::sync::Mutex::new(vec![Ok(vec![
+                pk(1, "", "u1", true, true),
+                pk(2, "unknown", "u2", true, true),
+                pk(3, "alpha.com", "u3", true, true),
+            ])]),
+            delete_result: Ok(()),
+        });
+        let s = AppState::new(store);
+        let visible = s.visible_passkeys();
+        let flat_ids: Vec<u8> = visible.iter().map(|p| p.credential_id[0]).collect();
+        assert_eq!(flat_ids, vec![3, 2, 1]);
+
+        let groups = AppState::grouped_passkeys(&visible);
+        let group_headers: Vec<&str> = groups.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(group_headers, vec!["alpha.com", "unknown", "Unknown domain"]);
+    }
+
+    #[test]
+    fn sorting_cycles_and_orders_correctly() {
+        let store = Arc::new(MockStore {
+            list_results: std::sync::Mutex::new(vec![Ok(vec![
+                pk(1, "b.com", "zoe", false, true),
+                pk(2, "a.com", "amy", true, true),
+            ])]),
+            delete_result: Ok(()),
+        });
+        let mut s = AppState::new(store);
+        assert_eq!(s.passkeys[0].rp_id, "a.com");
+
+        s.cycle_sort(); // DomainDesc
+        assert_eq!(s.sort, SortKind::DomainDesc);
+        assert_eq!(s.passkeys[0].rp_id, "b.com");
+
+        s.cycle_sort(); // AccountAsc
+        assert_eq!(s.sort, SortKind::AccountAsc);
+        assert_eq!(s.passkeys[0].user_name, "amy");
+
+        s.cycle_sort(); // SyncedFirst
+        assert_eq!(s.sort, SortKind::SyncedFirst);
+        assert!(s.passkeys[0].backed_up);
+    }
+
+    #[test]
+    fn bulk_delete_removes_selected_removable_items() {
+        let mut s = AppState::new(Arc::new(DemoStore::new()));
+        s.toggle_bulk_mode();
+        let first_id = s.passkeys[0].credential_id.clone();
+        let third_id = s.passkeys[2].credential_id.clone();
+        s.toggle_bulk_item(first_id.clone());
+        s.toggle_bulk_item(third_id.clone());
+        assert_eq!(s.bulk_selected.len(), 2);
+
+        s.request_bulk_delete();
+        assert_eq!(s.pending_delete_count(), 2);
+        s.confirm_delete();
+        assert_eq!(s.passkeys.len(), 4);
+        assert!(!s.passkeys.iter().any(|p| p.credential_id == first_id || p.credential_id == third_id));
+    }
+
+    #[test]
+    fn poll_background_processes_refreshed_event_and_clears_loading() {
+        let mut s = AppState::new(Arc::new(DemoStore::new()));
+        s.loading = true;
+        s.bg_tx
+            .send(BgEvent::Refreshed {
+                result: Ok(vec![pk(9, "example.org", "neo", true, true)]),
+                post_success_toast: Some("Reloaded".into()),
+            })
+            .unwrap();
+        assert!(s.poll_background());
+        assert!(!s.loading);
+        assert_eq!(s.passkeys.len(), 1);
+        assert_eq!(
+            s.toast.as_ref().map(|t| (t.kind, t.message.as_str())),
+            Some((BannerKind::Success, "Reloaded"))
+        );
+    }
+
+    #[test]
+    fn check_updates_handles_up_to_date_available_and_error() {
+        let mut s = AppState::new(Arc::new(DemoStore::new()));
+        s.checking_updates = true;
+        s.bg_tx
+            .send(BgEvent::UpdateChecked(Ok(UpdateCheckOutcome::UpToDate(
+                "0.1.0".into(),
+            ))))
+            .unwrap();
+        assert!(s.poll_background());
+        assert!(!s.checking_updates);
+        assert_eq!(
+            s.toast.as_ref().map(|t| (t.kind, t.message.as_str())),
+            Some((BannerKind::Success, "Passkey Vault v0.1.0 is up to date."))
+        );
+
+        let info = UpdateInfo {
+            version: "0.2.0".into(),
+            tag: "v0.2.0".into(),
+            exe_url: "https://example.com/passkey-vault.exe".into(),
+            checksums_url: "https://example.com/SHA256SUMS.txt".into(),
+            release_url: "https://example.com/release".into(),
+            notes: "New release".into(),
+        };
+        s.checking_updates = true;
+        s.bg_tx
+            .send(BgEvent::UpdateChecked(Ok(UpdateCheckOutcome::Available(
+                info.clone(),
+            ))))
+            .unwrap();
+        assert!(s.poll_background());
+        assert!(!s.checking_updates);
+        assert_eq!(s.available_update, Some(info));
+
+        s.checking_updates = true;
+        s.bg_tx
+            .send(BgEvent::UpdateChecked(Err("network error".into())))
+            .unwrap();
+        assert!(s.poll_background());
+        assert_eq!(
+            s.toast.as_ref().map(|t| (t.kind, t.message.as_str())),
+            Some((BannerKind::Error, "network error"))
+        );
+    }
+}
