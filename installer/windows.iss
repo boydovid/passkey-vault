@@ -8,7 +8,7 @@
 #define MyAppName "Passkey Vault"
 #define MyAppExeName "passkey-vault.exe"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.1"
+  #define MyAppVersion "1.0.2"
 #endif
 #define MyAppPublisher "boydovid"
 #define MyAppURL "https://github.com/boydovid/passkey-vault"
