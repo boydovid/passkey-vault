@@ -19,10 +19,11 @@ A native Windows desktop passkey viewer and manager built with Rust, [Rune](http
 |  |  |
 | --- | --- |
 | ![Light mode](assets/screens/light.png) | ![Credentials grouped by domain](assets/screens/grouped.png) |
+| ![Search filtering](assets/screens/search.png) | ![Synced filter](assets/screens/filter-synced.png) |
 | ![Delete confirmation](assets/screens/delete-confirm.png) | ![Bulk selection](assets/screens/bulk.png) |
 | ![Keyboard shortcuts](assets/screens/shortcuts.png) | ![App menu](assets/screens/app-menu.png) |
 | ![Compact drawer layout](assets/screens/compact-drawer.png) | ![Vault locked](assets/screens/lock.png) |
-| ![Passcode setup](assets/screens/lock-setup.png) |  |
+| ![Passcode setup](assets/screens/lock-setup.png) | ![Refreshing passkeys](assets/screens/loading.png) |
 
 <sub>Screenshots regenerate with `scripts/capture-screenshots.ps1` (runs the app with `--demo --scene <name>` and captures the window).</sub>
 

@@ -47,6 +47,8 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
     ("default", |_| {}),
     ("light", |s| s.dark_mode = false),
     ("grouped", |s| s.group_by_domain = true),
+    ("search", |s| s.search = TextEdit::new("github")),
+    ("filter-synced", |s| s.filter = FilterKind::Synced),
     ("delete-confirm", |s| s.request_delete()),
     ("loading", |s| s.loading = true),
     ("bulk", |s| s.bulk_mode = true),
