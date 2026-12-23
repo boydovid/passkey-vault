@@ -1,6 +1,6 @@
 [package]
 name = "passkey-vault"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Native Windows desktop passkey viewer built with Rune and Win32 WebAuthn"
 
