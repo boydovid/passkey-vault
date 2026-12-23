@@ -2,6 +2,8 @@
 
 A native Windows desktop passkey viewer and manager built with Rust, [Rune](https://github.com/anomalyco/rune), and the Win32 Windows Hello WebAuthn API (`webauthn.dll`).
 
+![Passkey Vault main window: sidebar with passkey list and detail panel](assets/screenshot.png)
+
 ## Features
 
 - **Inspect Windows Hello passkeys:** View Relying Party domain, username, display name, sync status (`Synced` / `Device-only`), removability, and Base64URL / Hex cryptographic IDs.
