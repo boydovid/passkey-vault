@@ -1746,7 +1746,7 @@ fn lock_screen(s: &AppState, p: Palette) -> El {
     } else {
         "Enter your passcode to unlock the vault.".to_string()
     };
-    dialog = dialog.child(text(hint).font(type_::BODY).color(p.muted_fg));
+    dialog = dialog.child(text(hint).w_full().wrap().font(type_::BODY).color(p.muted_fg));
 
     dialog = dialog.child(
         text_input(&s.passcode_input, type_::BODY)
@@ -1776,7 +1776,7 @@ fn lock_screen(s: &AppState, p: Palette) -> El {
 
     if let Some(err) = &s.lock_error {
         dialog = dialog.child(
-            text(err.clone()).font(type_::LABEL).color(p.destructive),
+            text(err.clone()).w_full().wrap().font(type_::LABEL).color(p.destructive),
         );
     }
 
