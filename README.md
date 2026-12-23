@@ -11,14 +11,15 @@ A native Windows desktop passkey viewer and manager built with Rust, [Rune](http
 - **Single & Bulk Delete:** 2-step confirmation modal for removable credentials; non-removable credentials are protected.
 - **Responsive Shell:** Connected sidebar + floating island layout that collapses into a slide-over drawer on narrow windows.
 - **Dark & Light Modes:** Switchable from the App Icon Dropdown.
-- **In-App Self-Updater:** Checks `boydovid/passkey-vault` GitHub Releases, verifies `SHA256SUMS.txt`, swaps the `.exe`, and relaunches.
+- **Optional Passcode Lock:** Lock the vault with an app-set passcode (Argon2-hashed, stored in Windows Credential Manager) and unlock with Windows Hello biometrics or the passcode as fallback.
+- **In-App Self-Updater:** Checks `boydovid/passkey-vault` GitHub Releases, downloads the new `Setup.exe`, and re-runs it silently to upgrade in place.
 
 ## Installation
 
-Get the latest Windows installer from the [Releases page](https://github.com/boydovid/passkey-vault/releases/latest) (currently [v0.1.2](https://github.com/boydovid/passkey-vault/releases/tag/v0.1.2)):
+Get the latest Windows installer from the [Releases page](https://github.com/boydovid/passkey-vault/releases/latest) (currently [v1.0.0](https://github.com/boydovid/passkey-vault/releases/tag/v1.0.0)):
 
 1. Open the [latest release](https://github.com/boydovid/passkey-vault/releases/latest).
-2. Under **Assets**, download `PasskeyVault-<version>-Setup.exe` — e.g. [PasskeyVault-0.1.2-Setup.exe](https://github.com/boydovid/passkey-vault/releases/download/v0.1.2/PasskeyVault-0.1.2-Setup.exe).
+2. Under **Assets**, download `PasskeyVault-<version>-Setup.exe` — e.g. [PasskeyVault-1.0.0-Setup.exe](https://github.com/boydovid/passkey-vault/releases/download/v1.0.0/PasskeyVault-1.0.0-Setup.exe).
 3. Run the installer. It installs per-user (no admin required) into `%LOCALAPPDATA%\Programs\Passkey Vault` and adds a Start Menu shortcut.
 4. Launch **Passkey Vault** from the Start Menu — the in-app self-updater checks for new releases automatically.
 
@@ -60,7 +61,7 @@ The compiled binary is written to `target\release\passkey-vault.exe`.
 
 ### Building the installer
 
-The Windows installer is built with [Inno Setup](https://jrsoftware.org/isinfo.php) from [installer/windows.iss](installer/windows.iss). It installs per-user (no admin) into `%LOCALAPPDATA%\Programs\Passkey Vault`, which keeps the install directory user-writable so the in-app self-updater can swap the `.exe` in place.
+The Windows installer is built with [Inno Setup](https://jrsoftware.org/isinfo.php) from [installer/windows.iss](installer/windows.iss). It installs per-user (no admin) into `%LOCALAPPDATA%\Programs\Passkey Vault`, which keeps the install directory user-writable so the in-app self-updater can re-run a new `Setup.exe` over the existing install without elevation.
 
 ```powershell
 # After `cargo build --release`, with Inno Setup installed:
@@ -71,8 +72,6 @@ The installer is written to `target\installer\PasskeyVault-<version>-Setup.exe`.
 
 ## Releasing
 
-Pushing a version tag (`v*`, e.g. `v0.2.0`) triggers [release.yml](.github/workflows/release.yml) on `windows-latest`, which runs `cargo test`, builds `passkey-vault.exe`, generates `SHA256SUMS.txt`, builds the Inno Setup installer, and publishes all three to a GitHub Release:
+Pushing a version tag (`v*`, e.g. `v1.1.0`) triggers [release.yml](.github/workflows/release.yml) on `windows-latest`, which runs `cargo test`, builds `passkey-vault.exe`, builds the Inno Setup installer, and publishes a single asset to a GitHub Release:
 
-- `passkey-vault.exe` — bare binary (used by the in-app self-updater together with `SHA256SUMS.txt`)
-- `SHA256SUMS.txt` — SHA-256 checksum the self-updater verifies before swapping the `.exe`
-- `PasskeyVault-<version>-Setup.exe` — the Windows installer
+- `PasskeyVault-<version>-Setup.exe` — the Windows installer; the only shipped artifact. The in-app self-updater downloads this very file and re-runs it with `/VERYSILENT`, so upgrades and the uninstall entry can never drift apart.
