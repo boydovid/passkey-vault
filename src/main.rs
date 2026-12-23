@@ -41,18 +41,49 @@ fn init_demo_instant() -> AppState {
     AppState::new(Arc::new(DemoStore::new()))
 }
 
+/// Named UI states, shared by `AppSpec.scenes` (framework tooling) and the
+/// `--scene <name>` flag, which applies one at startup for screenshots.
+const SCENES: &[(&str, fn(&mut AppState))] = &[
+    ("default", |_| {}),
+    ("light", |s| s.dark_mode = false),
+    ("grouped", |s| s.group_by_domain = true),
+    ("delete-confirm", |s| s.request_delete()),
+    ("loading", |s| s.loading = true),
+    ("bulk", |s| s.bulk_mode = true),
+    ("shortcuts", |s| s.show_shortcuts = true),
+    ("compact-drawer", |s| s.drawer_open = true),
+    ("app-menu", |s| s.app_menu_open = true),
+    ("lock", |s| s.locked = true),
+    ("lock-setup", |s| {
+        s.locked = true;
+        s.setting_passcode = true;
+    }),
+];
+
 /// AppSpec.setup hook: install the waker, then check for a stored passcode.
 /// Headless runs (--snap / scene listing) never touch the Credential Manager,
-/// so unit tests and snapshot tooling can't be locked out.
+/// so unit tests and snapshot tooling can't be locked out. `--scene` likewise
+/// skips the passcode check and applies the named state directly, which keeps
+/// screenshot runs free of Windows Hello prompts.
 fn app_setup(s: &mut AppState, w: rune::Waker) {
     s.set_waker(w);
-    let headless = std::env::args().any(|a| {
+    let args: Vec<String> = std::env::args().collect();
+    let headless = args.iter().any(|a| {
         a == "--snap" || a == "--list-scenes" || a == "--list-stories"
     });
-    if !headless {
+    let scene = args
+        .iter()
+        .position(|a| a == "--scene")
+        .and_then(|i| args.get(i + 1));
+    if !headless && scene.is_none() {
         s.init_lock();
         if s.locked {
             LOCK_FOCUS_PENDING.store(true, Ordering::Relaxed);
+        }
+    }
+    if let Some(name) = scene {
+        if let Some((_, apply)) = SCENES.iter().find(|(n, _)| n == name) {
+            apply(s);
         }
     }
 }
@@ -65,6 +96,7 @@ fn main() {
     let headless = args
         .iter()
         .any(|a| a == "--snap" || a == "--list-scenes" || a == "--list-stories");
+    let scene = args.iter().position(|a| a == "--scene").is_some();
 
     if args.iter().any(|a| a == "--list-count") {
         let store: Box<dyn PasskeyStore> = if demo {
@@ -90,7 +122,7 @@ fn main() {
     let _ = rune::set_app_icon(include_bytes!("../assets/app-icon.png"));
 
     let init_fn: fn() -> AppState = if demo {
-        if headless {
+        if headless || scene {
             init_demo_instant
         } else {
             init_demo_interactive
@@ -110,17 +142,7 @@ fn main() {
             changed
         }),
         on_key: Some(on_global_key),
-        scenes: &[
-            ("default", |_| {}),
-            ("light", |s| s.dark_mode = false),
-            ("grouped", |s| s.group_by_domain = true),
-            ("delete-confirm", |s| s.request_delete()),
-            ("loading", |s| s.loading = true),
-            ("bulk", |s| s.bulk_mode = true),
-            ("shortcuts", |s| s.show_shortcuts = true),
-            ("compact-drawer", |s| s.drawer_open = true),
-            ("app-menu", |s| s.app_menu_open = true),
-        ],
+        scenes: SCENES,
         ..AppSpec::new("Passkey Vault", (1040.0, 700.0), init_fn, view)
     })
     .titlebar(Titlebar::new(TITLEBAR_HEIGHT))

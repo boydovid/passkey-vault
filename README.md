@@ -14,6 +14,18 @@ A native Windows desktop passkey viewer and manager built with Rust, [Rune](http
 - **Optional Passcode Lock:** Lock the vault with an app-set passcode (Argon2-hashed, stored in Windows Credential Manager) and unlock with Windows Hello biometrics or the passcode as fallback.
 - **In-App Self-Updater:** Checks `boydovid/passkey-vault` GitHub Releases, downloads the new `Setup.exe`, and re-runs it silently to upgrade in place.
 
+## Screenshots
+
+|  |  |
+| --- | --- |
+| ![Light mode](assets/screens/light.png) | ![Credentials grouped by domain](assets/screens/grouped.png) |
+| ![Delete confirmation](assets/screens/delete-confirm.png) | ![Bulk selection](assets/screens/bulk.png) |
+| ![Keyboard shortcuts](assets/screens/shortcuts.png) | ![App menu](assets/screens/app-menu.png) |
+| ![Compact drawer layout](assets/screens/compact-drawer.png) | ![Vault locked](assets/screens/lock.png) |
+| ![Passcode setup](assets/screens/lock-setup.png) |  |
+
+<sub>Screenshots regenerate with `scripts/capture-screenshots.ps1` (runs the app with `--demo --scene <name>` and captures the window).</sub>
+
 ## Installation
 
 Get the latest Windows installer from the [Releases page](https://github.com/boydovid/passkey-vault/releases/latest) (currently [v1.0.0](https://github.com/boydovid/passkey-vault/releases/tag/v1.0.0)):
