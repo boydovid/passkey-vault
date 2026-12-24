@@ -351,6 +351,14 @@ fn on_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.close_settings();
             return true;
         }
+        if ev.key == Key::Command('b') {
+            if LAST_COMPACT.load(Ordering::Relaxed) {
+                s.drawer_open = !s.drawer_open;
+            } else {
+                s.sidebar_open = !s.sidebar_open;
+            }
+            return true;
+        }
         return false;
     }
     match ev.key {
@@ -448,23 +456,20 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .min_h(0.0)
         .fill(p.bg);
 
-    if s.show_settings {
+    let right_panel = if s.show_settings {
+        settings_page(s, p, is_compact)
+    } else {
+        inspector(s, p, is_compact)
+    };
+
+    if is_compact {
         workspace = workspace.child(
             el().grow(1.0)
                 .h_full()
                 .min_h(0.0)
                 .px(space::SM)
                 .pb(space::SM)
-                .child(settings_page(s, p, is_compact)),
-        );
-    } else if is_compact {
-        workspace = workspace.child(
-            el().grow(1.0)
-                .h_full()
-                .min_h(0.0)
-                .px(space::SM)
-                .pb(space::SM)
-                .child(inspector(s, p, true)),
+                .child(right_panel),
         );
         if s.drawer_open {
             let drawer_w = (vw - 44.0).clamp(260.0, 320.0);
@@ -496,7 +501,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .min_h(0.0)
                     .pr(space::SM)
                     .pb(space::SM)
-                    .child(inspector(s, p, false)),
+                    .child(right_panel),
             );
     } else {
         workspace = workspace.child(
@@ -505,7 +510,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .min_h(0.0)
                 .px(space::SM)
                 .pb(space::SM)
-                .child(inspector(s, p, false)),
+                .child(right_panel),
         );
     }
 
@@ -828,18 +833,6 @@ fn app_menu_popover(s: &AppState, p: Palette, insets: ChromeInsets, is_compact: 
         })
     };
 
-    let settings_item = menu_row(
-        "menu-settings",
-        &icons::SETTINGS,
-        "Settings",
-        Some("Ctrl + ,"),
-        p,
-    )
-    .on_press(|s: &mut AppState| {
-        s.app_menu_open = false;
-        s.open_settings();
-    });
-
     let mut menu = col()
         .key("app-menu-popover")
         .absolute(x, y)
@@ -855,7 +848,6 @@ fn app_menu_popover(s: &AppState, p: Palette, insets: ChromeInsets, is_compact: 
         .child(refresh_item)
         .child(theme_item)
         .child(shortcuts_item)
-        .child(settings_item)
         .child(el().w_full().h(1.0).fill(p.border))
         .child(update_item);
 
@@ -1353,7 +1345,69 @@ fn sidebar(
             );
     }
 
+    let settings_active = s.show_settings;
+    let settings_btn = row()
+        .key("sidebar-settings-btn")
+        .w_full()
+        .px(space::SM)
+        .py(7.0)
+        .gap(space::SM)
+        .radius(8.0)
+        .center_y()
+        .fill(if settings_active {
+            p.row_selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(if settings_active {
+            p.row_selected
+        } else {
+            p.row_hover
+        })
+        .child(ui_icon(
+            &icons::SETTINGS,
+            14.0,
+            if settings_active {
+                p.on_row_selected
+            } else {
+                p.muted_fg
+            },
+        ))
+        .child(
+            text("Settings")
+                .grow(1.0)
+                .font(type_::LABEL)
+                .color(if settings_active {
+                    p.on_row_selected
+                } else {
+                    p.fg
+                }),
+        )
+        .child(
+            text("Ctrl + ,")
+                .font(
+                    type_::MONO_CAPTION
+                        .family(rune::Family::Named("Consolas, ui-monospace")),
+                )
+                .color(p.muted_fg),
+        )
+        .on_press(move |s: &mut AppState| {
+            if !s.show_settings {
+                s.open_settings();
+            }
+            if is_drawer {
+                s.drawer_open = false;
+            }
+        });
+
     panel
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(
+            el().w_full()
+                .px(space::SM)
+                .py(space::XS)
+                .child(settings_btn),
+        )
 }
 
 fn filter_pill(
@@ -1397,7 +1451,7 @@ fn passkey_row(
     close_drawer: bool,
     is_dup: bool,
 ) -> El {
-    let is_selected = s.selected_id.as_deref() == Some(pk.credential_id.as_slice());
+    let is_selected = !s.show_settings && s.selected_id.as_deref() == Some(pk.credential_id.as_slice());
     let is_bulk_checked = s.is_bulk_selected(&pk.credential_id);
     let id_clone = pk.credential_id.clone();
     let removable = pk.removable;
@@ -1506,9 +1560,14 @@ fn passkey_row(
                     s.toggle_bulk_item(id_clone.clone());
                 }
             } else {
-                s.select(id_clone.clone());
-                if close_drawer {
-                    s.drawer_open = false;
+                if s.show_settings {
+                    s.close_settings();
+                }
+                if !s.show_settings {
+                    s.select(id_clone.clone());
+                    if close_drawer {
+                        s.drawer_open = false;
+                    }
                 }
             }
         })

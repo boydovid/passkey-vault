@@ -354,8 +354,12 @@ impl AppState {
                     }
                 }
                 BgEvent::QuietUpdateChecked(res) => {
-                    if let Ok(UpdateCheckOutcome::Available(info)) = res {
-                        self.quiet_update = Some(info);
+                    if let Ok(UpdateCheckOutcome::Available(info)) = res
+                        && !self.installing_update
+                        && self.available_update.is_none()
+                    {
+                        self.quiet_update = None;
+                        self.available_update = Some(info);
                     }
                 }
                 BgEvent::UpdateInstallResult(res) => {
@@ -581,8 +585,10 @@ impl AppState {
     }
 
     pub fn dismiss_update(&mut self) {
-        if !self.installing_update {
-            self.available_update = None;
+        if !self.installing_update
+            && let Some(info) = self.available_update.take()
+        {
+            self.quiet_update = Some(info);
         }
     }
 
@@ -2089,8 +2095,11 @@ mod tests {
             ))))
             .unwrap();
         assert!(s.poll_background());
-        assert_eq!(s.quiet_update, Some(info.clone()));
+        assert!(s.quiet_update.is_none());
+        assert_eq!(s.available_update, Some(info.clone()));
+        s.dismiss_update();
         assert!(s.available_update.is_none());
+        assert_eq!(s.quiet_update, Some(info.clone()));
         s.open_quiet_update();
         assert!(s.quiet_update.is_none());
         assert_eq!(s.available_update, Some(info));
