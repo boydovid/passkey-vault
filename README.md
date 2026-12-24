@@ -29,10 +29,10 @@ A native Windows desktop passkey viewer and manager built with Rust, [Rune](http
 
 ## Installation
 
-Get the latest Windows installer from the [Releases page](https://github.com/boydovid/passkey-vault/releases/latest) (currently [v1.0.2](https://github.com/boydovid/passkey-vault/releases/tag/v1.0.2)):
+Get the latest Windows installer from the [Releases page](https://github.com/boydovid/passkey-vault/releases/latest) (currently [v1.1.0](https://github.com/boydovid/passkey-vault/releases/tag/v1.1.0)):
 
 1. Open the [latest release](https://github.com/boydovid/passkey-vault/releases/latest).
-2. Under **Assets**, download `PasskeyVault-<version>-Setup.exe` — e.g. [PasskeyVault-1.0.2-Setup.exe](https://github.com/boydovid/passkey-vault/releases/download/v1.0.2/PasskeyVault-1.0.2-Setup.exe).
+2. Under **Assets**, download `PasskeyVault-<version>-Setup.exe` — e.g. [PasskeyVault-1.1.0-Setup.exe](https://github.com/boydovid/passkey-vault/releases/download/v1.1.0/PasskeyVault-1.1.0-Setup.exe).
 3. Run the installer. It installs per-user (no admin required) into `%LOCALAPPDATA%\Programs\Passkey Vault` and adds a Start Menu shortcut.
 4. Launch **Passkey Vault** from the Start Menu — the in-app self-updater checks for new releases automatically.
 
