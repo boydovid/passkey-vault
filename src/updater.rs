@@ -55,6 +55,7 @@ pub fn parse_release_json(json: &str) -> Result<UpdateInfo, String> {
     let assets_slice = extract_top_array(json, "assets")
         .ok_or_else(|| "Release metadata is missing 'assets'.".to_string())?;
 
+    let expected_prefix = format!("https://github.com/{GITHUB_REPO}/releases/download/");
     let mut setup_url: Option<String> = None;
 
     for obj in iter_json_objects(assets_slice) {
@@ -64,7 +65,7 @@ pub fn parse_release_json(json: &str) -> Result<UpdateInfo, String> {
         let Some(url) = extract_top_string(obj, "browser_download_url") else {
             continue;
         };
-        if !url.starts_with("https://") {
+        if !url.starts_with(&expected_prefix) {
             continue;
         }
         if name.starts_with(ASSET_SETUP_PREFIX) && name.ends_with(ASSET_SETUP_SUFFIX) {
@@ -255,20 +256,6 @@ fn iter_json_objects(array_json: &str) -> Vec<&str> {
         i = next;
     }
     out
-}
-
-/// Removes leftover `.old` / `.new` update staging files from a previous self-update.
-pub fn cleanup_old_binary() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::fs::remove_file(suffixed_path(&exe, ".old"));
-        let _ = std::fs::remove_file(suffixed_path(&exe, ".new"));
-    }
-}
-
-fn suffixed_path(base: &std::path::Path, suffix: &str) -> PathBuf {
-    let mut os = base.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
 }
 
 /// Queries GitHub Releases for the latest release of [`GITHUB_REPO`].

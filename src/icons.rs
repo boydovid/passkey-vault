@@ -140,6 +140,18 @@ pub static UPDATE_CHECK: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 3v12m0 0-4-4m4 4 4-4M5 20h14"/>"#,
 };
 
+pub static SETTINGS: Icon = Icon {
+    name: "settings",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>"#,
+};
+
+pub static ARROW_LEFT: Icon = Icon {
+    name: "arrow-left",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m12 19-7-7 7-7M19 12H5"/>"#,
+};
+
 pub fn ui_icon(ic: &'static Icon, size: f32, color: Color) -> El {
     icon(ic, size).color(color)
 }

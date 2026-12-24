@@ -15,11 +15,14 @@ use windows::core::Error;
 use windows::Security::Credentials::UI::{
     UserConsentVerifier, UserConsentVerificationResult, UserConsentVerifierAvailability,
 };
-use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
+use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, ERROR_NOT_FOUND};
 use windows::Win32::Security::Credentials::{
-    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CredFree, CredReadW, CredWriteW, CREDENTIALW,
+    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CredDeleteW, CredFree, CredReadW, CredWriteW,
+    CREDENTIALW,
 };
-use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPTGENRANDOM_FLAGS};
+use windows::Win32::Security::Cryptography::{
+    BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COWAIT_DISPATCH_CALLS, COWAIT_DISPATCH_WINDOW_MESSAGES,
     CoInitializeEx, CoUninitialize, CoWaitForMultipleHandles,
@@ -60,39 +63,84 @@ pub enum BiometricOutcome {
 // Passcode storage (Credential Manager + Argon2)
 // ---------------------------------------------------------------------------
 
-/// True when a passcode has been stored for this app.
-pub fn passcode_set() -> bool {
-    read_stored_hash().is_some()
+/// Stored lock configuration in Credential Manager.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockConfig {
+    pub hash: String,
+    pub windows_hello: bool,
 }
 
-/// Hash `pass` with Argon2 (random salt from BCryptGenRandom) and store the
-/// PHC string in the Credential Manager. Returns an error string on failure.
-pub fn save_passcode(pass: &str) -> Result<(), String> {
+/// Encode `hash` and `windows_hello` preference for Credential Manager storage.
+pub fn encode_lock_config(hash: &str, windows_hello: bool) -> String {
+    format!("hello={}\n{hash}", if windows_hello { "1" } else { "0" })
+}
+
+/// Decode a stored Credential Manager blob, defaulting legacy bare Argon2 PHC
+/// strings to `windows_hello = true`.
+pub fn decode_lock_config(raw: &str) -> LockConfig {
+    if let Some(rest) = raw.strip_prefix("hello=1\n") {
+        LockConfig {
+            hash: rest.trim().to_string(),
+            windows_hello: true,
+        }
+    } else if let Some(rest) = raw.strip_prefix("hello=0\n") {
+        LockConfig {
+            hash: rest.trim().to_string(),
+            windows_hello: false,
+        }
+    } else {
+        LockConfig {
+            hash: raw.trim().to_string(),
+            windows_hello: true,
+        }
+    }
+}
+
+/// Read the stored lock configuration from Credential Manager, if present.
+pub fn read_lock_config() -> Option<LockConfig> {
+    read_stored_hash().map(|raw| decode_lock_config(&raw))
+}
+
+/// Hash `pass` with Argon2 (random salt from BCryptGenRandom) and return the
+/// PHC string.
+pub fn hash_passcode(pass: &str) -> Result<String, String> {
     if pass.trim().is_empty() {
         return Err("Passcode cannot be empty.".to_string());
     }
     let salt = random_salt_string()?;
-    let hash = Argon2::default()
+    Argon2::default()
         .hash_password(pass.as_bytes(), &salt)
-        .map_err(|e| format!("Could not hash passcode: {e}"))?
-        .to_string();
-    write_stored_hash(&hash)
+        .map(|h| h.to_string())
+        .map_err(|e| format!("Could not hash passcode: {e}"))
 }
 
-/// Verify `pass` against the stored hash. `Ok(true)`/`Ok(false)` for a
-/// mismatch, `Err` when nothing is stored or the stored value is corrupt.
-pub fn verify_passcode(pass: &str) -> Result<bool, String> {
-    let stored = read_stored_hash().ok_or("No passcode is set.")?;
+/// Verify `pass` against a stored Argon2 PHC string.
+pub fn verify_passcode_hash(pass: &str, stored_hash: &str) -> Result<bool, String> {
     let parsed =
-        PasswordHash::new(&stored).map_err(|e| format!("Stored passcode is corrupt: {e}"))?;
+        PasswordHash::new(stored_hash).map_err(|e| format!("Stored passcode is corrupt: {e}"))?;
     Ok(Argon2::default()
         .verify_password(pass.as_bytes(), &parsed)
         .is_ok())
 }
 
+/// Hash `pass` with Argon2 (random salt from BCryptGenRandom) and store the
+/// encoded `LockConfig` in Credential Manager. Returns an error string on failure.
+pub fn save_passcode(pass: &str, windows_hello: bool) -> Result<(), String> {
+    let hash = hash_passcode(pass)?;
+    let encoded = encode_lock_config(&hash, windows_hello);
+    write_stored_hash(&encoded)
+}
+
+/// Verify `pass` against the stored hash. `Ok(true)`/`Ok(false)` for a
+/// mismatch, `Err` when nothing is stored or the stored value is corrupt.
+pub fn verify_passcode(pass: &str) -> Result<bool, String> {
+    let cfg = read_lock_config().ok_or("No passcode is set.")?;
+    verify_passcode_hash(pass, &cfg.hash)
+}
+
 fn random_salt_string() -> Result<SaltString, String> {
     let mut buf = [0u8; 16];
-    let status = unsafe { BCryptGenRandom(None, &mut buf, BCRYPTGENRANDOM_FLAGS(0)) };
+    let status = unsafe { BCryptGenRandom(None, &mut buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
     if !status.is_ok() {
         return Err(format!(
             "Could not generate a salt (BCryptGenRandom HRESULT {:#X}).",
@@ -160,6 +208,9 @@ where
     });
 }
 
+const RPC_S_CALLPENDING: windows::core::HRESULT =
+    windows::core::HRESULT(0x8001_0115_u32 as i32);
+
 /// Wait for `op` to finish, pumping COM messages the whole time. Without the
 /// pump the completion callback can never marshal back to this thread and the
 /// call would deadlock. `CoWaitForMultipleHandles` rejects an empty handle
@@ -169,7 +220,11 @@ fn wait_async<T: windows::core::RuntimeType>(op: &IAsyncOperation<T>) -> Result<
     let result = loop {
         if op.Status()? == AsyncStatus::Started {
             let flags = (COWAIT_DISPATCH_CALLS | COWAIT_DISPATCH_WINDOW_MESSAGES).0 as u32;
-            unsafe { CoWaitForMultipleHandles(flags, 50, &[event])? };
+            if let Err(err) = unsafe { CoWaitForMultipleHandles(flags, 50, &[event]) } {
+                if err.code() != RPC_S_CALLPENDING {
+                    break Err(err);
+                }
+            }
         } else {
             break op.GetResults();
         }
@@ -195,8 +250,11 @@ fn request_biometric_unlock() -> BiometricOutcome {
         Ok(result) if result == UserConsentVerificationResult::Verified => {
             BiometricOutcome::Verified
         }
+        Ok(result) if result == UserConsentVerificationResult::Canceled => {
+            BiometricOutcome::Canceled
+        }
         Ok(_) => BiometricOutcome::Failed,
-        Err(err) if err.code().0 as u32 == ERROR_CANCELLED.0 => BiometricOutcome::Canceled,
+        Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => BiometricOutcome::Canceled,
         Err(_) => BiometricOutcome::Failed,
     }
 }
@@ -239,12 +297,129 @@ pub fn start_verify_passcode(tx: mpsc::Sender<BgEvent>, waker: Waker, pass: Stri
     });
 }
 
-/// Hash and store `pass` on a plain worker thread; delivers `LockSave`.
-pub fn start_save_passcode(tx: mpsc::Sender<BgEvent>, waker: Waker, pass: String) {
+/// Delete the stored passcode from Credential Manager. Treats `ERROR_NOT_FOUND`
+/// as success so removing an already-absent passcode is idempotent.
+pub fn remove_passcode() -> Result<(), String> {
+    let target = windows::core::HSTRING::from(CRED_TARGET);
+    match unsafe { CredDeleteW(&target, CRED_TYPE_GENERIC, None) } {
+        Ok(()) => Ok(()),
+        Err(err) if err.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
+        Err(err) => Err(format!(
+            "Could not remove the passcode from Credential Manager (HRESULT {:#X}).",
+            err.code().0 as u32
+        )),
+    }
+}
+
+/// Verify `pass` against the stored hash; if it matches, delete the stored
+/// passcode from Credential Manager. Returns `Ok(false)` on a mismatch.
+pub fn verify_and_remove_passcode(pass: &str) -> Result<bool, String> {
+    if !verify_passcode(pass)? {
+        return Ok(false);
+    }
+    remove_passcode()?;
+    Ok(true)
+}
+
+/// Verify `pass` and remove the stored passcode on a plain worker thread;
+/// delivers `LockRemove`.
+pub fn start_verify_and_remove_passcode(
+    tx: mpsc::Sender<BgEvent>,
+    waker: Waker,
+    pass: String,
+) {
     let tx = tx.clone();
     std::thread::spawn(move || {
-        let result = save_passcode(&pass);
+        let result = verify_and_remove_passcode(&pass);
+        let _ = tx.send(BgEvent::LockRemove(result));
+        waker();
+    });
+}
+
+/// Update the stored `windows_hello` preference without changing the passcode.
+pub fn update_windows_hello(windows_hello: bool) -> Result<bool, String> {
+    let cfg = read_lock_config().ok_or("No passcode is set.")?;
+    let encoded = encode_lock_config(&cfg.hash, windows_hello);
+    write_stored_hash(&encoded)?;
+    Ok(windows_hello)
+}
+
+/// Persist the `windows_hello` preference on a plain worker thread; delivers
+/// `LockHelloSaved`.
+pub fn start_update_windows_hello(
+    tx: mpsc::Sender<BgEvent>,
+    waker: Waker,
+    windows_hello: bool,
+) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let result = update_windows_hello(windows_hello);
+        let _ = tx.send(BgEvent::LockHelloSaved(result));
+        waker();
+    });
+}
+
+/// Hash and store `pass` (and the Windows Hello preference) on a plain worker
+/// thread; delivers `LockSave`.
+pub fn start_save_passcode(
+    tx: mpsc::Sender<BgEvent>,
+    waker: Waker,
+    pass: String,
+    windows_hello: bool,
+) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let result = save_passcode(&pass, windows_hello);
         let _ = tx.send(BgEvent::LockSave(result));
         waker();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passcode_hash_and_verify_round_trip() {
+        let hash = hash_passcode("correct-horse-1234").unwrap();
+        assert_eq!(verify_passcode_hash("correct-horse-1234", &hash), Ok(true));
+        assert_eq!(verify_passcode_hash("wrong-passcode", &hash), Ok(false));
+    }
+
+    #[test]
+    fn passcode_hash_rejects_empty_and_corrupt_hash() {
+        assert!(hash_passcode("").is_err());
+        assert!(hash_passcode("   ").is_err());
+        assert!(verify_passcode_hash("1234", "not-a-valid-phc-string").is_err());
+    }
+
+    #[test]
+    fn lock_config_encode_decode_round_trip_and_legacy() {
+        let hash = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA";
+        let enc_on = encode_lock_config(hash, true);
+        assert_eq!(
+            decode_lock_config(&enc_on),
+            LockConfig {
+                hash: hash.to_string(),
+                windows_hello: true,
+            }
+        );
+
+        let enc_off = encode_lock_config(hash, false);
+        assert_eq!(
+            decode_lock_config(&enc_off),
+            LockConfig {
+                hash: hash.to_string(),
+                windows_hello: false,
+            }
+        );
+
+        assert_eq!(
+            decode_lock_config(hash),
+            LockConfig {
+                hash: hash.to_string(),
+                windows_hello: true,
+            }
+        );
+    }
 }

@@ -47,8 +47,14 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
     ("default", |_| {}),
     ("light", |s| s.dark_mode = false),
     ("grouped", |s| s.group_by_domain = true),
-    ("search", |s| s.search = TextEdit::new("github")),
-    ("filter-synced", |s| s.filter = FilterKind::Synced),
+    ("search", |s| {
+        s.search = TextEdit::new("github");
+        s.ensure_valid_selection();
+    }),
+    ("filter-synced", |s| {
+        s.filter = FilterKind::Synced;
+        s.ensure_valid_selection();
+    }),
     ("delete-confirm", |s| s.request_delete()),
     ("loading", |s| s.loading = true),
     ("bulk", |s| s.bulk_mode = true),
@@ -56,10 +62,7 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
     ("compact-drawer", |s| s.drawer_open = true),
     ("app-menu", |s| s.app_menu_open = true),
     ("lock", |s| s.locked = true),
-    ("lock-setup", |s| {
-        s.locked = true;
-        s.setting_passcode = true;
-    }),
+    ("lock-setup", |s| s.show_settings = true),
 ];
 
 /// AppSpec.setup hook: install the waker, then check for a stored passcode.
@@ -91,8 +94,6 @@ fn app_setup(s: &mut AppState, w: rune::Waker) {
 }
 
 fn main() {
-    updater::cleanup_old_binary();
-
     let args: Vec<String> = std::env::args().collect();
     let demo = args.iter().any(|a| a == "--demo");
     let headless = args
@@ -167,14 +168,10 @@ fn copy_text(s: &mut AppState, field: CopiedField, value: String) {
 
 fn on_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.locked {
-        // The lock screen owns Enter/Escape; every other key falls through to
-        // the focused passcode field.
+        // The lock screen owns Enter; every other key falls through to the
+        // focused passcode field.
         if ev.key == Key::Enter {
             s.submit_passcode();
-            return true;
-        }
-        if ev.key == Key::Escape && s.setting_passcode {
-            s.cancel_set_passcode();
             return true;
         }
         return false;
@@ -207,6 +204,13 @@ fn on_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if ev.key == Key::Enter {
             s.confirm_delete();
+            return true;
+        }
+        return false;
+    }
+    if s.show_settings {
+        if ev.key == Key::Escape {
+            s.close_settings();
             return true;
         }
         return false;
@@ -292,7 +296,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     LAST_COMPACT.store(is_compact, Ordering::Relaxed);
 
     if s.locked {
-        return lock_screen(s, p);
+        return lock_screen(s, p, vw);
     }
 
     let mut workspace = row()
@@ -302,7 +306,16 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .min_h(0.0)
         .fill(p.bg);
 
-    if is_compact {
+    if s.show_settings {
+        workspace = workspace.child(
+            el().grow(1.0)
+                .h_full()
+                .min_h(0.0)
+                .px(space::SM)
+                .pb(space::SM)
+                .child(settings_page(s, p, is_compact)),
+        );
+    } else if is_compact {
         workspace = workspace.child(
             el().grow(1.0)
                 .h_full()
@@ -380,11 +393,11 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
 
     if s.pending_delete.is_some() {
-        root = root.child(delete_modal(s, p));
+        root = root.child(delete_modal(s, p, vw));
     } else if let Some(info) = &s.available_update {
-        root = root.child(update_modal(info, s.installing_update, p));
+        root = root.child(update_modal(info, s.installing_update, p, vw));
     } else if s.show_shortcuts {
-        root = root.child(shortcuts_modal(p));
+        root = root.child(shortcuts_modal(p, vw));
     }
 
     root
@@ -479,13 +492,22 @@ fn top_bar(
     }
 
     let breadcrumb = if !is_compact && vw >= 640.0 {
-        if let Some(pk) = s.selected_passkey() {
+        if s.show_settings {
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .pl(space::MD)
+                .center_y()
+                .child(text("Settings").font(type_::LABEL).color(p.fg))
+        } else if let Some(pk) = s.selected_passkey() {
             let domain = if pk.rp_id.is_empty() {
                 "Unknown domain"
             } else {
                 &pk.rp_id
             };
             row()
+                .grow(1.0)
+                .min_w(0.0)
                 .gap(6.0)
                 .center_y()
                 .pl(space::MD)
@@ -493,18 +515,21 @@ fn top_bar(
                 .child(text("/").font(type_::LABEL).color(p.muted_fg.alpha(0.5)))
                 .child(
                     text(pk.account_label().to_string())
+                        .min_w(0.0)
                         .truncate()
                         .font(type_::LABEL)
                         .color(p.fg),
                 )
         } else {
             row()
+                .grow(1.0)
+                .min_w(0.0)
                 .pl(space::MD)
                 .center_y()
                 .child(text("Passkey Vault").font(type_::LABEL).color(p.muted_fg))
         }
     } else {
-        el()
+        el().grow(1.0)
     };
 
     let pad_x = if is_compact { space::SM } else { space::MD };
@@ -519,7 +544,6 @@ fn top_bar(
         .window_drag()
         .child(left)
         .child(breadcrumb)
-        .child(el().grow(1.0))
 }
 
 fn app_menu_popover(s: &AppState, p: Palette, insets: ChromeInsets, is_compact: bool) -> El {
@@ -633,25 +657,13 @@ fn app_menu_popover(s: &AppState, p: Palette, insets: ChromeInsets, is_compact: 
         s.start_check_updates();
     });
 
-    let lock_item = if s.lock_enabled {
-        menu_row("menu-lock", &icons::LOCK, "Lock vault", None, p).on_press(
-            |s: &mut AppState| {
-                s.app_menu_open = false;
-                s.lock_now();
-                LOCK_FOCUS_PENDING.store(true, Ordering::Relaxed);
-            },
-        )
-    } else {
-        menu_row("menu-lock", &icons::LOCK, "Set passcode", None, p).on_press(
-            |s: &mut AppState| {
-                s.app_menu_open = false;
-                s.begin_set_passcode();
-                LOCK_FOCUS_PENDING.store(true, Ordering::Relaxed);
-            },
-        )
-    };
+    let settings_item = menu_row("menu-settings", &icons::SETTINGS, "Settings", None, p)
+        .on_press(|s: &mut AppState| {
+            s.app_menu_open = false;
+            s.open_settings();
+        });
 
-    col()
+    let mut menu = col()
         .key("app-menu-popover")
         .absolute(x, y)
         .w(272.0)
@@ -666,10 +678,25 @@ fn app_menu_popover(s: &AppState, p: Palette, insets: ChromeInsets, is_compact: 
         .child(refresh_item)
         .child(theme_item)
         .child(shortcuts_item)
+        .child(settings_item)
         .child(el().w_full().h(1.0).fill(p.border))
-        .child(update_item)
-        .child(el().w_full().h(1.0).fill(p.border))
-        .child(lock_item)
+        .child(update_item);
+
+    if s.lock_enabled {
+        menu = menu
+            .child(el().w_full().h(1.0).fill(p.border))
+            .child(
+                menu_row("menu-lock", &icons::LOCK, "Lock vault", None, p).on_press(
+                    |s: &mut AppState| {
+                        s.app_menu_open = false;
+                        s.lock_now();
+                        LOCK_FOCUS_PENDING.store(true, Ordering::Relaxed);
+                    },
+                ),
+            );
+    }
+
+    menu
 }
 
 fn menu_row(
@@ -911,26 +938,6 @@ fn sidebar(
         .child(row().gap(2.0).center_y().child(group_pill).child(select_btn));
 
     let mut list = col().key("passkey-list").w_full().gap(2.0);
-
-    if s.loading {
-        list = list.child(
-            row()
-                .key("loading-strip")
-                .w_full()
-                .px(space::SM)
-                .py(space::XS)
-                .gap(space::SM)
-                .radius(8.0)
-                .fill(p.muted_surface)
-                .center_y()
-                .child(ui_icon(&icons::REFRESH, 13.0, p.primary))
-                .child(
-                    text("Refreshing passkeys…")
-                        .font(type_::LABEL)
-                        .color(p.muted_fg),
-                ),
-        );
-    }
 
     if visible.is_empty() && !s.loading {
         let is_filtered = !s.passkeys.is_empty();
@@ -1673,18 +1680,357 @@ fn action_button(key: &'static str, label: &'static str, p: Palette) -> El {
         .child(text(label).font(type_::LABEL).color(p.fg))
 }
 
-fn lock_screen(s: &AppState, p: Palette) -> El {
-    let setting = s.setting_passcode;
-    let title = if setting { "Set a passcode" } else { "Vault locked" };
-    let primary_label = match (setting, s.verifying) {
-        (true, _) => "Save passcode",
-        (false, true) => "Checking…",
-        (false, false) => "Unlock",
-    };
+fn passcode_input_box(
+    key: &'static str,
+    label: &'static str,
+    placeholder: &'static str,
+    value: &TextEdit,
+    on_edit: fn(&mut AppState) -> &mut TextEdit,
+    on_submit: fn(&mut AppState, &mut Tx),
+    p: Palette,
+) -> El {
+    row()
+        .w_full()
+        .h(36.0)
+        .px(space::MD)
+        .radius(8.0)
+        .fill(p.muted_surface)
+        .border(1.0, p.border_strong)
+        .center_y()
+        .child(
+            text_input(value, type_::BODY)
+                .key(key)
+                .label(label)
+                .secure()
+                .single_line()
+                .grow(1.0)
+                .color(p.fg)
+                .placeholder(placeholder, p.muted_fg)
+                .on_edit(on_edit)
+                .on_submit(on_submit),
+        )
+}
+
+fn windows_hello_toggle(s: &AppState, p: Palette) -> El {
+    let hello_on = s.windows_hello_enabled;
+    let verifying = s.verifying;
+    let switch = row()
+        .w(34.0)
+        .h(20.0)
+        .padding(3.0)
+        .radius(10.0)
+        .fill(if hello_on { p.primary } else { p.muted_surface })
+        .border(1.0, if hello_on { p.primary } else { p.border_strong })
+        .center_y()
+        .child(if hello_on { el().grow(1.0) } else { el() })
+        .child(
+            el().size(12.0, 12.0)
+                .radius(6.0)
+                .fill(if hello_on { p.on_primary } else { p.muted_fg }),
+        );
+    row()
+        .key("lock-hello-toggle")
+        .w_full()
+        .px(space::MD)
+        .py(space::SM)
+        .gap(space::MD)
+        .radius(8.0)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .hover(if verifying { p.surface } else { p.row_hover })
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("Unlock with Windows Hello")
+                        .font(type_::LABEL)
+                        .color(p.fg),
+                )
+                .child(
+                    text("Auto-prompt biometrics with passcode fallback")
+                        .w_full()
+                        .wrap()
+                        .font(type_::LABEL)
+                        .color(p.muted_fg),
+                ),
+        )
+        .child(switch)
+        .on_press(move |s: &mut AppState| {
+            if !verifying {
+                s.toggle_windows_hello();
+            }
+        })
+}
+
+fn settings_page(s: &AppState, p: Palette, is_compact: bool) -> El {
+    let verifying = s.verifying;
+    let header = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .child(
+            row()
+                .gap(space::MD)
+                .center_y()
+                .child(
+                    row()
+                        .key("settings-back-btn")
+                        .px(space::MD)
+                        .py(6.0)
+                        .gap(space::XS)
+                        .radius(radius::SM)
+                        .fill(p.muted_surface)
+                        .border(1.0, p.border)
+                        .hover(if verifying { p.muted_surface } else { p.row_hover })
+                        .center_y()
+                        .child(ui_icon(
+                            &icons::ARROW_LEFT,
+                            14.0,
+                            if verifying { p.muted_fg } else { p.fg },
+                        ))
+                        .child(
+                            text("Back")
+                                .font(type_::LABEL)
+                                .color(if verifying { p.muted_fg } else { p.fg }),
+                        )
+                        .on_press(move |s: &mut AppState| {
+                            if !verifying {
+                                s.close_settings();
+                            }
+                        }),
+                )
+                .child(text("Settings").font(type_::TITLE).color(p.fg)),
+        );
+
+    let status_pill = el()
+        .px(space::SM)
+        .py(3.0)
+        .radius(radius::SM)
+        .fill(if s.lock_enabled {
+            p.accent_soft
+        } else {
+            p.muted_surface
+        })
+        .border(1.0, p.border)
+        .child(
+            text(if s.lock_enabled { "Enabled" } else { "Off" })
+                .font(type_::LABEL)
+                .color(if s.lock_enabled { p.accent } else { p.muted_fg }),
+        );
+
+    let mut card_header_right = row().gap(space::SM).center_y().child(status_pill);
+    if s.lock_enabled {
+        card_header_right = card_header_right.child(
+            row()
+                .key("settings-lock-now-btn")
+                .px(space::MD)
+                .py(6.0)
+                .gap(space::XS)
+                .radius(radius::SM)
+                .fill(p.muted_surface)
+                .border(1.0, p.border)
+                .hover(p.row_hover)
+                .center_y()
+                .child(ui_icon(&icons::LOCK, 13.0, p.fg))
+                .child(text("Lock vault").font(type_::LABEL).color(p.fg))
+                .on_press(|s: &mut AppState| {
+                    s.lock_now();
+                    LOCK_FOCUS_PENDING.store(true, Ordering::Relaxed);
+                }),
+        );
+    }
+
+    let mut lock_card = col()
+        .w_full()
+        .padding(space::LG)
+        .gap(space::MD)
+        .radius(10.0)
+        .fill(p.surface_elevated)
+        .border(1.0, p.border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    row()
+                        .gap(space::SM)
+                        .center_y()
+                        .child(ui_icon(&icons::LOCK, 16.0, p.primary))
+                        .child(text("Passcode lock").font(type_::LABEL).color(p.fg)),
+                )
+                .child(card_header_right),
+        );
+
+    if !s.lock_enabled {
+        lock_card = lock_card
+            .child(
+                text(format!(
+                    "Choose a passcode of at least {} characters. It locks the app each time it starts.",
+                    crate::lock::MIN_PASSCODE_LEN
+                ))
+                .w_full()
+                .wrap()
+                .font(type_::BODY)
+                .color(p.muted_fg),
+            )
+            .child(passcode_input_box(
+                "settings-passcode",
+                "New passcode",
+                "New passcode",
+                &s.passcode_input,
+                |s| &mut s.passcode_input,
+                |s, tx| {
+                    if s.passcode_confirm.text.is_empty() {
+                        tx.focus("settings-passcode-confirm", false);
+                    } else {
+                        s.submit_set_passcode();
+                    }
+                },
+                p,
+            ))
+            .child(passcode_input_box(
+                "settings-passcode-confirm",
+                "Confirm passcode",
+                "Repeat passcode",
+                &s.passcode_confirm,
+                |s| &mut s.passcode_confirm,
+                |s, _| s.submit_set_passcode(),
+                p,
+            ))
+            .child(windows_hello_toggle(s, p));
+
+        if let Some(err) = &s.lock_error {
+            lock_card = lock_card.child(
+                text(err.clone())
+                    .w_full()
+                    .wrap()
+                    .font(type_::LABEL)
+                    .color(p.destructive),
+            );
+        }
+
+        lock_card = lock_card.child(
+            row().w_full().justify_end().child(
+                el().key("settings-save-passcode")
+                    .px(space::LG)
+                    .py(6.0)
+                    .radius(radius::SM)
+                    .fill(if verifying { p.muted_surface } else { p.primary })
+                    .hover(if verifying {
+                        p.muted_surface
+                    } else {
+                        p.primary.alpha(0.85)
+                    })
+                    .child(
+                        text(if verifying { "Saving…" } else { "Save passcode" })
+                            .font(type_::LABEL)
+                            .color(if verifying { p.muted_fg } else { p.on_primary }),
+                    )
+                    .on_press(|s: &mut AppState| s.submit_set_passcode()),
+            ),
+        );
+    } else {
+        lock_card = lock_card
+            .child(windows_hello_toggle(s, p))
+            .child(el().w_full().h(1.0).fill(p.border))
+            .child(text("Remove passcode").font(type_::LABEL).color(p.fg))
+            .child(
+                text("Enter your current passcode to remove the vault lock.")
+                    .w_full()
+                    .wrap()
+                    .font(type_::BODY)
+                    .color(p.muted_fg),
+            )
+            .child(passcode_input_box(
+                "settings-remove-passcode",
+                "Current passcode",
+                "Current passcode",
+                &s.passcode_input,
+                |s| &mut s.passcode_input,
+                |s, _| s.submit_remove_passcode(),
+                p,
+            ));
+
+        if let Some(err) = &s.lock_error {
+            lock_card = lock_card.child(
+                text(err.clone())
+                    .w_full()
+                    .wrap()
+                    .font(type_::LABEL)
+                    .color(p.destructive),
+            );
+        }
+
+        lock_card = lock_card.child(
+            row().w_full().justify_end().child(
+                el().key("settings-remove-passcode-btn")
+                    .px(space::LG)
+                    .py(6.0)
+                    .radius(radius::SM)
+                    .fill(if verifying {
+                        p.muted_surface
+                    } else {
+                        p.destructive
+                    })
+                    .hover(if verifying {
+                        p.muted_surface
+                    } else {
+                        p.destructive.alpha(0.85)
+                    })
+                    .child(
+                        text(if verifying {
+                            "Removing…"
+                        } else {
+                            "Remove passcode"
+                        })
+                        .font(type_::LABEL)
+                        .color(if verifying {
+                            p.muted_fg
+                        } else {
+                            p.on_destructive
+                        }),
+                    )
+                    .on_press(|s: &mut AppState| s.submit_remove_passcode()),
+            ),
+        );
+    }
+
+    el().key("settings-page")
+        .grow(1.0)
+        .h_full()
+        .min_h(0.0)
+        .radius(12.0)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .child(
+            col()
+                .w_full()
+                .h_full()
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .padding(if is_compact { space::LG } else { space::XL })
+                .gap(space::LG)
+                .child(header)
+                .child(lock_card),
+        )
+}
+
+fn lock_screen(s: &AppState, p: Palette, vw: f32) -> El {
+    let verifying = s.verifying;
+    let primary_label = if verifying { "Checking…" } else { "Unlock" };
 
     let mut actions = row().w_full().justify_end().gap(space::SM);
 
-    if !setting && s.biometric == BiometricStatus::Available {
+    if s.windows_hello_enabled && s.biometric == BiometricStatus::Available {
+        let bio_label = if s.biometric_prompting {
+            "Waiting…"
+        } else {
+            "Biometric unlock"
+        };
         actions = actions.child(
             el().key("lock-biometric")
                 .px(space::LG)
@@ -1696,15 +2042,8 @@ fn lock_screen(s: &AppState, p: Palette) -> El {
                 .center_y()
                 .gap(space::SM)
                 .child(ui_icon(&icons::LOCK, 13.0, p.muted_fg))
-                .child(text("Biometric unlock").font(type_::LABEL).color(p.fg))
+                .child(text(bio_label).font(type_::LABEL).color(p.fg))
                 .on_press(|s: &mut AppState| s.maybe_prompt_biometric()),
-        );
-    }
-
-    if setting {
-        actions = actions.child(
-            action_button("lock-cancel", "Cancel", p)
-                .on_press(|s: &mut AppState| s.cancel_set_passcode()),
         );
     }
 
@@ -1713,17 +2052,25 @@ fn lock_screen(s: &AppState, p: Palette) -> El {
             .px(space::LG)
             .py(6.0)
             .radius(radius::SM)
-            .fill(p.primary)
-            .hover(p.primary.alpha(0.85))
-            .child(text(primary_label).font(type_::LABEL).color(p.on_primary))
+            .fill(if verifying { p.muted_surface } else { p.primary })
+            .hover(if verifying {
+                p.muted_surface
+            } else {
+                p.primary.alpha(0.85)
+            })
+            .child(
+                text(primary_label)
+                    .font(type_::LABEL)
+                    .color(if verifying { p.muted_fg } else { p.on_primary }),
+            )
             .on_press(|s: &mut AppState| s.submit_passcode()),
     );
 
     let mut dialog = col()
         .key("lock-dialog")
         .role("dialog")
-        .label(if setting { "Set a passcode" } else { "Vault locked" })
-        .w(380.0)
+        .label("Vault locked")
+        .w((vw - 32.0).clamp(300.0, 380.0))
         .padding(space::XL)
         .gap(space::LG)
         .radius(radius::MD)
@@ -1735,62 +2082,48 @@ fn lock_screen(s: &AppState, p: Palette) -> El {
             .gap(space::SM)
             .center_y()
             .child(ui_icon(&icons::LOCK, 18.0, p.primary))
-            .child(text(title).font(type_::TITLE).color(p.fg)),
+            .child(text("Vault locked").font(type_::TITLE).color(p.fg)),
     );
-
-    let hint = if setting {
-        format!(
-            "Choose a passcode of at least {} characters. It locks the app each time it starts.",
-            crate::lock::MIN_PASSCODE_LEN
-        )
-    } else {
-        "Enter your passcode to unlock the vault.".to_string()
-    };
-    dialog = dialog.child(text(hint).w_full().wrap().font(type_::BODY).color(p.muted_fg));
 
     dialog = dialog.child(
-        text_input(&s.passcode_input, type_::BODY)
-            .key("lock-passcode")
-            .label("Passcode")
-            .secure()
-            .single_line()
+        text("Enter your passcode to unlock the vault.")
             .w_full()
-            .color(p.fg)
-            .placeholder(if setting { "New passcode" } else { "Passcode" }, p.muted_fg)
-            .on_edit(|s: &mut AppState| &mut s.passcode_input),
+            .wrap()
+            .font(type_::BODY)
+            .color(p.muted_fg),
     );
 
-    if setting {
-        dialog = dialog.child(
-            text_input(&s.passcode_confirm, type_::BODY)
-                .key("lock-passcode-confirm")
-                .label("Confirm passcode")
-                .secure()
-                .single_line()
-                .w_full()
-                .color(p.fg)
-                .placeholder("Repeat passcode", p.muted_fg)
-                .on_edit(|s: &mut AppState| &mut s.passcode_confirm),
-        );
-    }
+    dialog = dialog.child(passcode_input_box(
+        "lock-passcode",
+        "Passcode",
+        "Passcode",
+        &s.passcode_input,
+        |s| &mut s.passcode_input,
+        |s, _| s.submit_passcode(),
+        p,
+    ));
 
     if let Some(err) = &s.lock_error {
         dialog = dialog.child(
-            text(err.clone()).w_full().wrap().font(type_::LABEL).color(p.destructive),
+            text(err.clone())
+                .w_full()
+                .wrap()
+                .font(type_::LABEL)
+                .color(p.destructive),
         );
     }
 
     dialog = dialog.child(actions);
 
-    el().key("lock-scrim")
+    col().key("lock-scrim")
         .w_full()
         .h_full()
         .fill(p.bg)
-        .center()
-        .child(dialog)
+        .child(el().w_full().h(TITLEBAR_HEIGHT).window_drag())
+        .child(el().w_full().grow(1.0).center().child(dialog))
 }
 
-fn delete_modal(s: &AppState, p: Palette) -> El {
+fn delete_modal(s: &AppState, p: Palette, vw: f32) -> El {
     let (title, body) = match &s.pending_delete {
         Some(PendingDelete::Single(_)) => {
             if let Some(pk) = s.pending_delete_passkey() {
@@ -1828,7 +2161,7 @@ fn delete_modal(s: &AppState, p: Palette) -> El {
         .role("dialog")
         .label("Delete passkey?")
         .modal(true, |s: &mut AppState| s.cancel_delete())
-        .w(440.0)
+        .w((vw - 32.0).clamp(300.0, 440.0))
         .padding(space::XL)
         .gap(space::LG)
         .radius(radius::MD)
@@ -1880,7 +2213,7 @@ fn delete_modal(s: &AppState, p: Palette) -> El {
         .child(dialog)
 }
 
-fn shortcuts_modal(p: Palette) -> El {
+fn shortcuts_modal(p: Palette, vw: f32) -> El {
     let entries = [
         ("Ctrl + F", "Focus search"),
         ("Ctrl + B", "Toggle sidebar / drawer"),
@@ -1924,7 +2257,7 @@ fn shortcuts_modal(p: Palette) -> El {
         .role("dialog")
         .label("Keyboard shortcuts")
         .modal(true, |s: &mut AppState| s.show_shortcuts = false)
-        .w(420.0)
+        .w((vw - 32.0).clamp(300.0, 420.0))
         .padding(space::XL)
         .gap(space::LG)
         .radius(radius::MD)
@@ -1963,7 +2296,7 @@ fn shortcuts_modal(p: Palette) -> El {
         .child(dialog)
 }
 
-fn update_modal(info: &updater::UpdateInfo, installing: bool, p: Palette) -> El {
+fn update_modal(info: &updater::UpdateInfo, installing: bool, p: Palette, vw: f32) -> El {
     let current = concat!("v", env!("CARGO_PKG_VERSION"));
     let notes_preview = if info.notes.trim().is_empty() {
         "Includes the latest improvements and fixes.".to_string()
@@ -1976,7 +2309,7 @@ fn update_modal(info: &updater::UpdateInfo, installing: bool, p: Palette) -> El 
         .role("dialog")
         .label("Update available")
         .modal(true, |s: &mut AppState| s.dismiss_update())
-        .w(440.0)
+        .w((vw - 32.0).clamp(300.0, 440.0))
         .padding(space::XL)
         .gap(space::LG)
         .radius(radius::MD)
