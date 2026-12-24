@@ -53,6 +53,8 @@ CloseApplications=yes
 
 WizardStyle=modern
 ShowLanguageDialog=no
+Compression=lzma2/ultra64
+SolidCompression=yes
 
 ; Version info stamped onto Setup.exe itself (Explorer details pane).
 VersionInfoVersion={#MyAppVersion}
