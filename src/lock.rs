@@ -359,6 +359,37 @@ pub fn start_update_windows_hello(
     });
 }
 
+/// Verify `current` against the stored hash; if it matches, replace it with
+/// `new_pass` (preserving `windows_hello`). Returns `Ok(false)` on mismatch.
+pub fn verify_and_change_passcode(
+    current: &str,
+    new_pass: &str,
+    windows_hello: bool,
+) -> Result<bool, String> {
+    if !verify_passcode(current)? {
+        return Ok(false);
+    }
+    save_passcode(new_pass, windows_hello)?;
+    Ok(true)
+}
+
+/// Verify `current` and save `new_pass` on a plain worker thread; delivers
+/// `LockChange`.
+pub fn start_verify_and_change_passcode(
+    tx: mpsc::Sender<BgEvent>,
+    waker: Waker,
+    current: String,
+    new_pass: String,
+    windows_hello: bool,
+) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let result = verify_and_change_passcode(&current, &new_pass, windows_hello);
+        let _ = tx.send(BgEvent::LockChange(result));
+        waker();
+    });
+}
+
 /// Hash and store `pass` (and the Windows Hello preference) on a plain worker
 /// thread; delivers `LockSave`.
 pub fn start_save_passcode(

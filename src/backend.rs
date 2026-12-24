@@ -84,6 +84,117 @@ pub fn domain_monogram(rp_id: &str) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
+pub fn build_site_url(rp_id: &str) -> Option<String> {
+    let trimmed = rp_id.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+    {
+        return None;
+    }
+    Some(format!("https://{trimmed}"))
+}
+
+/// Returns `(url, is_direct_passkey_settings)` for `rp_id`, mapping popular
+/// providers directly to their passkey/security management page.
+pub fn manage_passkey_url(rp_id: &str) -> Option<(String, bool)> {
+    let normalized = rp_id.trim().to_ascii_lowercase();
+    let domain = normalized.strip_prefix("www.").unwrap_or(&normalized);
+    let direct = match domain {
+        "github.com" => Some("https://github.com/settings/security"),
+        "accounts.google.com" | "google.com" => {
+            Some("https://myaccount.google.com/signinoptions/passkeys")
+        }
+        "login.microsoftonline.com" | "login.live.com" | "microsoft.com" => {
+            Some("https://account.microsoft.com/security")
+        }
+        "apple.com" | "idmsa.apple.com" | "appleid.apple.com" => {
+            Some("https://account.apple.com/account/manage")
+        }
+        "amazon.com" => Some("https://www.amazon.com/a/settings/approval"),
+        "discord.com" => Some("https://discord.com/settings/account"),
+        "1password.com" => Some("https://my.1password.com/profile"),
+        "dashboard.stripe.com" | "stripe.com" => {
+            Some("https://dashboard.stripe.com/settings/user")
+        }
+        "dash.cloudflare.com" | "cloudflare.com" => {
+            Some("https://dash.cloudflare.com/profile/authentication")
+        }
+        "paypal.com" => Some("https://www.paypal.com/myaccount/security/"),
+        "dropbox.com" => Some("https://www.dropbox.com/account/security"),
+        "linkedin.com" => Some("https://www.linkedin.com/mypreferences/d/categories/sign-in-and-security"),
+        "x.com" | "twitter.com" => Some("https://x.com/settings/security"),
+        "npmjs.com" => Some("https://www.npmjs.com/settings/tfa"),
+        "ebay.com" => Some("https://accountsettings.ebay.com/uas"),
+        "shopify.com" => Some("https://accounts.shopify.com/security"),
+        _ => None,
+    };
+    if let Some(url) = direct {
+        return Some((url.to_string(), true));
+    }
+    build_site_url(rp_id).map(|u| (u, false))
+}
+
+#[cfg(target_os = "windows")]
+fn shell_open(target: &str) -> Result<(), String> {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let res = unsafe {
+        ShellExecuteW(
+            core::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if res <= 32 {
+        return Err(format!("Could not open '{target}' (code {res})."));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn open_https_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("Only HTTPS URLs can be opened.".to_string());
+    }
+    shell_open(url)
+}
+
+#[cfg(target_os = "windows")]
+pub fn open_windows_settings(uri: &str) -> Result<(), String> {
+    if !uri.starts_with("ms-settings:")
+        || uri.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Invalid Windows Settings URI.".to_string());
+    }
+    shell_open(uri)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn open_https_url(_url: &str) -> Result<(), String> {
+    Err("Opening URLs is only supported on Windows.".to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn open_windows_settings(_uri: &str) -> Result<(), String> {
+    Err("Windows Settings links are only supported on Windows.".to_string())
+}
+
 /// Opt-in demo store used only when `--demo` is passed on the CLI.
 pub struct DemoStore {
     items: Mutex<Vec<Passkey>>,
@@ -561,7 +672,7 @@ impl PasskeyStore for WindowsHelloStore {
 
 #[cfg(test)]
 mod tests {
-    use super::encode_base64url;
+    use super::{build_site_url, encode_base64url, manage_passkey_url};
 
     #[test]
     fn base64url_handles_all_padding_lengths_and_url_safe_chars() {
@@ -570,5 +681,35 @@ mod tests {
         assert_eq!(encode_base64url(b"fo"), "Zm8");
         assert_eq!(encode_base64url(b"foo"), "Zm9v");
         assert_eq!(encode_base64url(&[0xfb, 0xff, 0xfe]), "-__-");
+    }
+
+    #[test]
+    fn build_site_url_validates_rp_id() {
+        assert_eq!(
+            build_site_url("github.com"),
+            Some("https://github.com".to_string())
+        );
+        assert_eq!(build_site_url("bad/path"), None);
+        assert_eq!(build_site_url(""), None);
+    }
+
+    #[test]
+    fn manage_passkey_url_maps_known_providers_and_falls_back() {
+        assert_eq!(
+            manage_passkey_url("github.com"),
+            Some(("https://github.com/settings/security".to_string(), true))
+        );
+        assert_eq!(
+            manage_passkey_url("accounts.google.com"),
+            Some((
+                "https://myaccount.google.com/signinoptions/passkeys".to_string(),
+                true
+            ))
+        );
+        assert_eq!(
+            manage_passkey_url("example.org"),
+            Some(("https://example.org".to_string(), false))
+        );
+        assert_eq!(manage_passkey_url(""), None);
     }
 }

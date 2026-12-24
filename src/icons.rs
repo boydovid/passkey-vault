@@ -152,6 +152,12 @@ pub static ARROW_LEFT: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m12 19-7-7 7-7M19 12H5"/>"#,
 };
 
+pub static EXTERNAL_LINK: Icon = Icon {
+    name: "external-link",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>"#,
+};
+
 pub fn ui_icon(ic: &'static Icon, size: f32, color: Color) -> El {
     icon(ic, size).color(color)
 }

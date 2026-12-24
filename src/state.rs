@@ -1,6 +1,6 @@
 //! Application state, async background dispatch, sorting, bulk selection, and 2-step delete.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ pub enum FilterKind {
     All,
     Synced,
     DeviceOnly,
+    Duplicates,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +50,13 @@ impl SortKind {
 pub enum EncodingKind {
     Base64Url,
     Hex,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeMode {
+    System,
+    Dark,
+    Light,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,13 +97,17 @@ pub enum BgEvent {
         refreshed: Option<Result<Vec<Passkey>, String>>,
     },
     UpdateChecked(Result<UpdateCheckOutcome, String>),
+    QuietUpdateChecked(Result<UpdateCheckOutcome, String>),
     UpdateInstallResult(Result<(), String>),
     LockInfo(crate::lock::BiometricStatus),
     LockUnlock(crate::lock::BiometricOutcome),
     LockVerify(Result<bool, String>),
     LockSave(Result<(), String>),
     LockRemove(Result<bool, String>),
+    LockChange(Result<bool, String>),
     LockHelloSaved(Result<bool, String>),
+    SessionLocked,
+    SystemThemeChanged(bool),
 }
 
 pub struct AppState {
@@ -113,15 +125,24 @@ pub struct AppState {
     pub app_menu_open: bool,
     pub checking_updates: bool,
     pub available_update: Option<UpdateInfo>,
+    pub quiet_update: Option<UpdateInfo>,
     pub installing_update: bool,
     pub show_shortcuts: bool,
     pub selected_id: Option<Vec<u8>>,
     pub encoding: EncodingKind,
     pub pending_delete: Option<PendingDelete>,
     pub dark_mode: bool,
+    pub theme_mode: ThemeMode,
     pub toast: Option<Toast>,
     pub copied_field: Option<CopiedField>,
     pub copied_until: Option<Instant>,
+    pub clipboard_auto_clear: bool,
+    pub clipboard_clear_at: Option<Instant>,
+    pub minimize_to_tray: bool,
+    pub run_at_startup: bool,
+    pub start_minimized: bool,
+    pub window_w: u32,
+    pub window_h: u32,
     /// True when the Settings page is open.
     pub show_settings: bool,
     // ---- app lock (Windows Hello / passcode) ----
@@ -131,18 +152,30 @@ pub struct AppState {
     pub lock_enabled: bool,
     /// True when Windows Hello biometric unlock should be used.
     pub windows_hello_enabled: bool,
+    /// Auto-lock timeout in minutes (`0` = Off, `1`, `5`, `15`).
+    pub auto_lock_mins: u32,
     /// Biometric capability on this machine.
     pub biometric: BiometricStatus,
-    /// Passcode field while unlocking / setting / removing.
+    /// Current passcode field while changing passcode.
+    pub passcode_current: TextEdit,
+    /// Passcode field while unlocking / setting.
     pub passcode_input: TextEdit,
-    /// Confirmation field while setting a passcode.
+    /// Confirmation field while setting / changing a passcode.
     pub passcode_confirm: TextEdit,
+    /// Separate input for confirming current passcode before removal.
+    pub remove_passcode_input: TextEdit,
     /// Lock-screen or Settings error message (wrong passcode, mismatch, etc).
     pub lock_error: Option<String>,
+    /// Change-passcode error message on the Settings page.
+    pub change_error: Option<String>,
     /// True while a biometric prompt is pending.
     pub biometric_prompting: bool,
+    /// True only on startup lock so manual lock does not auto-prompt Windows Hello.
+    auto_prompt_biometric: bool,
     /// True while a passcode verify/save is in flight.
     pub verifying: bool,
+    last_activity: Instant,
+    prefs_enabled: bool,
     waker: Option<Waker>,
     bg_tx: mpsc::Sender<BgEvent>,
     bg_rx: mpsc::Receiver<BgEvent>,
@@ -166,6 +199,7 @@ impl AppState {
             app_menu_open: false,
             checking_updates: false,
             available_update: None,
+            quiet_update: None,
             installing_update: false,
             show_shortcuts: false,
             show_settings: false,
@@ -173,18 +207,33 @@ impl AppState {
             encoding: EncodingKind::Base64Url,
             pending_delete: None,
             dark_mode: true,
+            theme_mode: ThemeMode::Dark,
             toast: None,
             copied_field: None,
             copied_until: None,
+            clipboard_auto_clear: false,
+            clipboard_clear_at: None,
+            minimize_to_tray: false,
+            run_at_startup: false,
+            start_minimized: false,
+            window_w: 1040,
+            window_h: 700,
             locked: false,
             lock_enabled: false,
             windows_hello_enabled: true,
+            auto_lock_mins: 0,
             biometric: BiometricStatus::Unavailable,
+            passcode_current: TextEdit::new(""),
             passcode_input: TextEdit::new(""),
             passcode_confirm: TextEdit::new(""),
+            remove_passcode_input: TextEdit::new(""),
             lock_error: None,
+            change_error: None,
             biometric_prompting: false,
+            auto_prompt_biometric: false,
             verifying: false,
+            last_activity: Instant::now(),
+            prefs_enabled: false,
             waker: None,
             bg_tx,
             bg_rx,
@@ -197,7 +246,12 @@ impl AppState {
         self.waker = Some(waker);
     }
 
+    pub fn bg_sender(&self) -> mpsc::Sender<BgEvent> {
+        self.bg_tx.clone()
+    }
+
     pub fn start_refresh(&mut self) {
+        self.touch_activity();
         if self.loading {
             return;
         }
@@ -284,17 +338,24 @@ impl AppState {
                     self.checking_updates = false;
                     match res {
                         Ok(UpdateCheckOutcome::UpToDate(v)) => {
+                            self.quiet_update = None;
                             self.set_toast(
                                 BannerKind::Success,
                                 format!("Passkey Vault v{v} is up to date."),
                             );
                         }
                         Ok(UpdateCheckOutcome::Available(info)) => {
+                            self.quiet_update = None;
                             self.available_update = Some(info);
                         }
                         Err(err) => {
                             self.set_toast(BannerKind::Error, err);
                         }
+                    }
+                }
+                BgEvent::QuietUpdateChecked(res) => {
+                    if let Ok(UpdateCheckOutcome::Available(info)) = res {
+                        self.quiet_update = Some(info);
                     }
                 }
                 BgEvent::UpdateInstallResult(res) => {
@@ -306,8 +367,10 @@ impl AppState {
                 }
                 BgEvent::LockInfo(status) => {
                     self.biometric = status;
-                    // The lock screen auto-prompts once we know biometrics exist.
-                    self.maybe_prompt_biometric();
+                    if self.auto_prompt_biometric {
+                        self.auto_prompt_biometric = false;
+                        self.maybe_prompt_biometric();
+                    }
                 }
                 BgEvent::LockUnlock(outcome) => {
                     self.biometric_prompting = false;
@@ -368,11 +431,31 @@ impl AppState {
                             );
                         }
                         Ok(false) => {
-                            self.passcode_input = TextEdit::new("");
+                            self.remove_passcode_input = TextEdit::new("");
                             self.lock_error = Some("Incorrect passcode.".to_string());
                         }
                         Err(err) => {
                             self.lock_error = Some(err);
+                        }
+                    }
+                }
+                BgEvent::LockChange(res) => {
+                    self.verifying = false;
+                    match res {
+                        Ok(true) => {
+                            self.reset_lock_form();
+                            self.set_toast(
+                                BannerKind::Success,
+                                "Passcode updated.".to_string(),
+                            );
+                        }
+                        Ok(false) => {
+                            self.passcode_current = TextEdit::new("");
+                            self.change_error =
+                                Some("Current passcode is incorrect.".to_string());
+                        }
+                        Err(err) => {
+                            self.change_error = Some(err);
                         }
                     }
                 }
@@ -396,6 +479,16 @@ impl AppState {
                         }
                     }
                 }
+                BgEvent::SessionLocked => {
+                    if self.lock_enabled && !self.locked && !self.verifying {
+                        self.lock_now();
+                    }
+                }
+                BgEvent::SystemThemeChanged(is_dark) => {
+                    if self.theme_mode == ThemeMode::System {
+                        self.dark_mode = is_dark;
+                    }
+                }
             }
         }
 
@@ -414,7 +507,38 @@ impl AppState {
             self.toast = None;
             changed = true;
         }
+        if self.auto_lock_mins > 0
+            && self.lock_enabled
+            && !self.locked
+            && !self.verifying
+            && now.saturating_duration_since(self.last_activity)
+                >= Duration::from_secs(u64::from(self.auto_lock_mins) * 60)
+        {
+            self.lock_now();
+            changed = true;
+        }
         changed
+    }
+
+    pub fn start_quiet_update_check(&mut self) {
+        if self.store.is_demo() {
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = crate::updater::check_for_updates(env!("CARGO_PKG_VERSION"));
+            let _ = tx.send(BgEvent::QuietUpdateChecked(res));
+            waker();
+        });
+    }
+
+    pub fn open_quiet_update(&mut self) {
+        if let Some(info) = self.quiet_update.take() {
+            self.available_update = Some(info);
+        }
     }
 
     pub fn start_check_updates(&mut self) {
@@ -473,6 +597,7 @@ impl AppState {
             self.windows_hello_enabled = cfg.windows_hello;
             self.locked = true;
             if self.windows_hello_enabled {
+                self.auto_prompt_biometric = true;
                 self.start_lock_check();
             } else {
                 self.biometric = BiometricStatus::Unavailable;
@@ -497,8 +622,159 @@ impl AppState {
         }
     }
 
+    /// Load persisted user preferences from `%LOCALAPPDATA%\Passkey Vault\settings.ini`.
+    pub fn load_user_prefs(&mut self) {
+        self.prefs_enabled = true;
+        let prefs = crate::prefs::load_prefs();
+        self.theme_mode = prefs.theme_mode;
+        self.dark_mode = match self.theme_mode {
+            ThemeMode::System => crate::win_sys::system_uses_dark_theme(),
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+        };
+        self.sort = prefs.sort;
+        self.group_by_domain = prefs.group_by_domain;
+        self.encoding = prefs.encoding;
+        self.auto_lock_mins = prefs.auto_lock_mins;
+        self.clipboard_auto_clear = prefs.clipboard_auto_clear;
+        self.minimize_to_tray = prefs.minimize_to_tray;
+        self.start_minimized = prefs.start_minimized;
+        self.run_at_startup = crate::win_sys::is_run_at_startup_enabled();
+        self.window_w = prefs.window_w;
+        self.window_h = prefs.window_h;
+        self.apply_sort();
+    }
+
+    pub fn save_user_prefs(&self) {
+        if !self.prefs_enabled {
+            return;
+        }
+        crate::prefs::save_prefs(&crate::prefs::UserPrefs {
+            theme_mode: self.theme_mode,
+            sort: self.sort,
+            group_by_domain: self.group_by_domain,
+            encoding: self.encoding,
+            auto_lock_mins: self.auto_lock_mins,
+            clipboard_auto_clear: self.clipboard_auto_clear,
+            minimize_to_tray: self.minimize_to_tray,
+            start_minimized: self.start_minimized,
+            window_w: self.window_w,
+            window_h: self.window_h,
+        });
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode) {
+        self.theme_mode = mode;
+        self.dark_mode = match mode {
+            ThemeMode::System => crate::win_sys::system_uses_dark_theme(),
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+        };
+        self.save_user_prefs();
+    }
+
+    pub fn toggle_run_at_startup(&mut self) {
+        let next = !self.run_at_startup;
+        match crate::win_sys::set_run_at_startup(next, self.start_minimized) {
+            Ok(()) => {
+                self.run_at_startup = next;
+            }
+            Err(err) => {
+                self.set_toast(BannerKind::Error, err);
+            }
+        }
+    }
+
+    pub fn toggle_start_minimized(&mut self) {
+        let next = !self.start_minimized;
+        if self.run_at_startup
+            && let Err(err) = crate::win_sys::set_run_at_startup(true, next)
+        {
+            self.set_toast(BannerKind::Error, err);
+            return;
+        }
+        self.start_minimized = next;
+        self.save_user_prefs();
+    }
+
+    pub fn toggle_minimize_to_tray(&mut self) {
+        self.minimize_to_tray = !self.minimize_to_tray;
+        self.save_user_prefs();
+    }
+
+    pub fn set_window_size(&mut self, w: u32, h: u32) {
+        let cw = w.clamp(440, 3840);
+        let ch = h.clamp(480, 2160);
+        if self.window_w != cw || self.window_h != ch {
+            self.window_w = cw;
+            self.window_h = ch;
+            self.save_user_prefs();
+        }
+    }
+
+    pub fn vault_summary(&self) -> (usize, usize, usize, usize) {
+        let total = self.passkeys.len();
+        let synced = self.passkeys.iter().filter(|p| p.backed_up).count();
+        let device_only = total.saturating_sub(synced);
+        let non_removable = self.passkeys.iter().filter(|p| !p.removable).count();
+        let dups = self.duplicate_count();
+        (synced, device_only, non_removable, dups)
+    }
+
+    pub fn touch_activity(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    pub fn toggle_dark_mode(&mut self) {
+        self.set_theme_mode(if self.dark_mode {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        });
+    }
+
+    pub fn toggle_group_by_domain(&mut self) {
+        self.group_by_domain = !self.group_by_domain;
+        self.save_user_prefs();
+    }
+
+    pub fn set_encoding(&mut self, encoding: EncodingKind) {
+        self.encoding = encoding;
+        self.copied_field = None;
+        self.copied_until = None;
+        self.save_user_prefs();
+    }
+
+    pub fn set_auto_lock_mins(&mut self, mins: u32) {
+        if matches!(mins, 0 | 1 | 5 | 15) {
+            self.auto_lock_mins = mins;
+            self.touch_activity();
+            self.save_user_prefs();
+        }
+    }
+
+    pub fn toggle_clipboard_auto_clear(&mut self) {
+        self.clipboard_auto_clear = !self.clipboard_auto_clear;
+        if !self.clipboard_auto_clear {
+            self.clipboard_clear_at = None;
+        }
+        self.save_user_prefs();
+    }
+
+    pub fn take_due_clipboard_clear(&mut self) -> bool {
+        if self
+            .clipboard_clear_at
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.clipboard_clear_at = None;
+            return true;
+        }
+        false
+    }
+
     /// Open the Settings page.
     pub fn open_settings(&mut self) {
+        self.touch_activity();
         self.reset_lock_form();
         self.show_settings = true;
     }
@@ -508,6 +784,7 @@ impl AppState {
         if self.verifying {
             return;
         }
+        self.touch_activity();
         self.reset_lock_form();
         self.show_settings = false;
     }
@@ -532,14 +809,19 @@ impl AppState {
     /// Clear the lock screen after a successful unlock.
     pub fn unlock(&mut self) {
         self.reset_lock_form();
+        self.touch_activity();
         self.locked = false;
     }
 
     fn reset_lock_form(&mut self) {
+        self.passcode_current = TextEdit::new("");
         self.passcode_input = TextEdit::new("");
         self.passcode_confirm = TextEdit::new("");
+        self.remove_passcode_input = TextEdit::new("");
         self.lock_error = None;
+        self.change_error = None;
         self.biometric_prompting = false;
+        self.auto_prompt_biometric = false;
         self.verifying = false;
     }
 
@@ -591,12 +873,51 @@ impl AppState {
         );
     }
 
+    /// Verify the current passcode and update to a new passcode from Settings.
+    pub fn submit_change_passcode(&mut self) {
+        if self.verifying || !self.lock_enabled {
+            return;
+        }
+        let current = self.passcode_current.text.clone();
+        let new_pass = self.passcode_input.text.clone();
+        let confirm = self.passcode_confirm.text.clone();
+        if current.is_empty() {
+            self.change_error = Some("Enter your current passcode.".to_string());
+            return;
+        }
+        if new_pass.trim().is_empty() {
+            self.change_error = Some("New passcode cannot be blank.".to_string());
+            return;
+        }
+        if new_pass.chars().count() < crate::lock::MIN_PASSCODE_LEN {
+            self.change_error = Some(format!(
+                "New passcode must be at least {} characters.",
+                crate::lock::MIN_PASSCODE_LEN
+            ));
+            return;
+        }
+        if new_pass != confirm {
+            self.passcode_confirm = TextEdit::new("");
+            self.change_error = Some("New passcodes do not match.".to_string());
+            return;
+        }
+        self.verifying = true;
+        self.change_error = None;
+        crate::lock::start_verify_and_change_passcode(
+            self.bg_tx.clone(),
+            self.lock_waker(),
+            current,
+            new_pass,
+            self.windows_hello_enabled,
+        );
+    }
+
     /// Verify the current passcode and remove the vault lock from Settings.
     pub fn submit_remove_passcode(&mut self) {
         if self.verifying || !self.lock_enabled {
             return;
         }
-        let pass = self.passcode_input.text.clone();
+        let pass = self.remove_passcode_input.text.clone();
         if pass.is_empty() {
             self.lock_error = Some("Enter your current passcode.".to_string());
             return;
@@ -657,8 +978,18 @@ impl AppState {
     }
 
     pub fn mark_copied(&mut self, field: CopiedField) {
+        self.touch_activity();
         self.copied_field = Some(field);
         self.copied_until = Some(Instant::now() + Duration::from_secs(2));
+        if self.clipboard_auto_clear {
+            self.clipboard_clear_at = Some(Instant::now() + Duration::from_secs(30));
+            if let Some(waker) = self.waker.clone() {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(30_100));
+                    waker();
+                });
+            }
+        }
         if let Some(waker) = self.waker.clone() {
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(2050));
@@ -723,8 +1054,10 @@ impl AppState {
     }
 
     pub fn cycle_sort(&mut self) {
+        self.touch_activity();
         self.sort = self.sort.next();
         self.apply_sort();
+        self.save_user_prefs();
     }
 
     pub fn filter_counts(&self) -> (usize, usize, usize) {
@@ -735,19 +1068,63 @@ impl AppState {
     }
 
     pub fn clear_filters(&mut self) {
+        self.touch_activity();
         self.search = TextEdit::new("");
         self.filter = FilterKind::All;
         self.ensure_valid_selection();
     }
 
+    /// Returns `(rp_id, account_label)` keys (lowercased) that appear more than once.
+    pub fn duplicate_keys(&self) -> HashSet<(String, String)> {
+        let mut counts: HashMap<(String, String), usize> = HashMap::new();
+        for p in &self.passkeys {
+            let key = (
+                p.rp_id.to_ascii_lowercase(),
+                p.account_label().to_ascii_lowercase(),
+            );
+            *counts.entry(key).or_insert(0) += 1;
+        }
+        counts
+            .into_iter()
+            .filter_map(|(k, count)| (count > 1).then_some(k))
+            .collect()
+    }
+
+    pub fn duplicate_count(&self) -> usize {
+        let dup_keys = self.duplicate_keys();
+        if dup_keys.is_empty() {
+            return 0;
+        }
+        self.passkeys
+            .iter()
+            .filter(|p| {
+                dup_keys.contains(&(
+                    p.rp_id.to_ascii_lowercase(),
+                    p.account_label().to_ascii_lowercase(),
+                ))
+            })
+            .count()
+    }
+
     pub fn visible_passkeys(&self) -> Vec<&Passkey> {
         let q = self.search.text.trim().to_ascii_lowercase();
+        let dup_keys = if self.filter == FilterKind::Duplicates {
+            Some(self.duplicate_keys())
+        } else {
+            None
+        };
         self.passkeys
             .iter()
             .filter(|p| match self.filter {
                 FilterKind::All => true,
                 FilterKind::Synced => p.backed_up,
                 FilterKind::DeviceOnly => !p.backed_up,
+                FilterKind::Duplicates => dup_keys.as_ref().is_some_and(|keys| {
+                    keys.contains(&(
+                        p.rp_id.to_ascii_lowercase(),
+                        p.account_label().to_ascii_lowercase(),
+                    ))
+                }),
             })
             .filter(|p| {
                 if q.is_empty() {
@@ -757,6 +1134,10 @@ impl AppState {
                     || p.rp_name.to_ascii_lowercase().contains(&q)
                     || p.user_name.to_ascii_lowercase().contains(&q)
                     || p.user_display_name.to_ascii_lowercase().contains(&q)
+                    || encode_base64url(&p.credential_id)
+                        .to_ascii_lowercase()
+                        .contains(&q)
+                    || encode_hex(&p.credential_id).contains(&q)
             })
             .collect()
     }
@@ -801,6 +1182,7 @@ impl AppState {
     }
 
     pub fn select(&mut self, credential_id: Vec<u8>) {
+        self.touch_activity();
         if self.selected_id.as_ref() != Some(&credential_id) {
             self.selected_id = Some(credential_id);
             self.pending_delete = None;
@@ -894,6 +1276,45 @@ impl AppState {
         } else {
             self.bulk_selected.push(id);
         }
+    }
+
+    pub fn select_all_visible_removable(&mut self) {
+        self.touch_activity();
+        let visible_ids: Vec<Vec<u8>> = self
+            .visible_passkeys()
+            .into_iter()
+            .filter(|p| p.removable)
+            .map(|p| p.credential_id.clone())
+            .collect();
+        let all_selected = !visible_ids.is_empty()
+            && visible_ids.iter().all(|id| self.is_bulk_selected(id));
+        if all_selected {
+            self.bulk_selected
+                .retain(|id| !visible_ids.iter().any(|v| v == id));
+        } else {
+            for id in visible_ids {
+                if !self.is_bulk_selected(&id) {
+                    self.bulk_selected.push(id);
+                }
+            }
+        }
+    }
+
+    pub fn select_duplicate_removable(&mut self) {
+        self.touch_activity();
+        let dup_keys = self.duplicate_keys();
+        self.bulk_selected = self
+            .passkeys
+            .iter()
+            .filter(|p| {
+                p.removable
+                    && dup_keys.contains(&(
+                        p.rp_id.to_ascii_lowercase(),
+                        p.account_label().to_ascii_lowercase(),
+                    ))
+            })
+            .map(|p| p.credential_id.clone())
+            .collect();
     }
 
     pub fn request_delete(&mut self) {
@@ -1513,12 +1934,12 @@ mod tests {
 
         // Wrong passcode clears input and keeps lock enabled.
         s.verifying = true;
-        s.passcode_input = TextEdit::new("wrong");
+        s.remove_passcode_input = TextEdit::new("wrong");
         s.bg_tx.send(BgEvent::LockRemove(Ok(false))).unwrap();
         assert!(s.poll_background());
         assert!(!s.verifying);
         assert!(s.lock_enabled);
-        assert!(s.passcode_input.text.is_empty());
+        assert!(s.remove_passcode_input.text.is_empty());
         assert_eq!(s.lock_error.as_deref(), Some("Incorrect passcode."));
 
         // Error keeps lock enabled with the error message.
@@ -1544,5 +1965,199 @@ mod tests {
             s.toast.as_ref().map(|t| (t.kind, t.message.as_str())),
             Some((BannerKind::Success, "Passcode removed."))
         );
+    }
+
+    #[test]
+    fn manual_lock_does_not_auto_prompt_biometric() {
+        let mut s = AppState::new(Arc::new(DemoStore::new()));
+        s.lock_enabled = true;
+        s.windows_hello_enabled = true;
+        s.locked = true;
+
+        s.bg_tx
+            .send(BgEvent::LockInfo(BiometricStatus::Available))
+            .unwrap();
+        assert!(s.poll_background());
+        assert_eq!(s.biometric, BiometricStatus::Available);
+        assert!(!s.biometric_prompting);
+        assert!(s.locked);
+    }
+
+    #[test]
+    fn search_matches_credential_id_in_base64url_and_hex() {
+        let mut s = AppState::new(Arc::new(DemoStore::new()));
+        let first = s.passkeys[0].clone();
+        let hex_prefix = encode_hex(&first.credential_id)[..8].to_string();
+        let b64_prefix = encode_base64url(&first.credential_id)[..8].to_string();
+
+        s.search = TextEdit::new(&hex_prefix);
+        assert_eq!(s.visible_passkeys().len(), 1);
+        assert_eq!(s.visible_passkeys()[0].credential_id, first.credential_id);
+
+        s.search = TextEdit::new(&b64_prefix);
+        assert_eq!(s.visible_passkeys().len(), 1);
+        assert_eq!(s.visible_passkeys()[0].credential_id, first.credential_id);
+    }
+
+    #[test]
+    fn duplicate_detection_and_filter() {
+        let store = Arc::new(MockStore {
+            list_results: std::sync::Mutex::new(vec![Ok(vec![
+                pk(1, "github.com", "octo@example.com", true, true),
+                pk(2, "github.com", "octo@example.com", false, true),
+                pk(3, "google.com", "octo@example.com", true, true),
+            ])]),
+            delete_result: Ok(()),
+        });
+        let mut s = AppState::new(store);
+        assert_eq!(s.duplicate_count(), 2);
+        let keys = s.duplicate_keys();
+        assert!(keys.contains(&("github.com".to_string(), "octo@example.com".to_string())));
+        assert!(!keys.contains(&("google.com".to_string(), "octo@example.com".to_string())));
+
+        s.filter = FilterKind::Duplicates;
+        assert_eq!(s.visible_passkeys().len(), 2);
+    }
+
+    #[test]
+    fn change_passcode_validation_and_events() {
+        let mut s = AppState::new(Arc::new(DemoStore::new()));
+        s.lock_enabled = true;
+        s.open_settings();
+
+        s.submit_change_passcode();
+        assert_eq!(
+            s.change_error.as_deref(),
+            Some("Enter your current passcode.")
+        );
+
+        s.passcode_current = TextEdit::new("1234");
+        s.passcode_input = TextEdit::new("12");
+        s.passcode_confirm = TextEdit::new("12");
+        s.submit_change_passcode();
+        assert!(s.change_error.as_deref().unwrap().contains("at least"));
+
+        s.passcode_input = TextEdit::new("5678");
+        s.passcode_confirm = TextEdit::new("9999");
+        s.submit_change_passcode();
+        assert_eq!(
+            s.change_error.as_deref(),
+            Some("New passcodes do not match.")
+        );
+        assert!(s.passcode_confirm.text.is_empty());
+
+        s.verifying = true;
+        s.bg_tx.send(BgEvent::LockChange(Ok(false))).unwrap();
+        assert!(s.poll_background());
+        assert!(s.passcode_current.text.is_empty());
+        assert_eq!(
+            s.change_error.as_deref(),
+            Some("Current passcode is incorrect.")
+        );
+
+        s.verifying = true;
+        s.bg_tx.send(BgEvent::LockChange(Ok(true))).unwrap();
+        assert!(s.poll_background());
+        assert!(s.change_error.is_none());
+        assert_eq!(
+            s.toast.as_ref().map(|t| (t.kind, t.message.as_str())),
+            Some((BannerKind::Success, "Passcode updated."))
+        );
+    }
+
+    #[test]
+    fn auto_lock_and_clipboard_clear_and_quiet_update() {
+        let mut s = AppState::new(Arc::new(DemoStore::new()));
+        s.lock_enabled = true;
+        s.auto_lock_mins = 1;
+        s.last_activity = Instant::now() - Duration::from_secs(65);
+        assert!(s.poll_background());
+        assert!(s.locked);
+
+        s.clipboard_clear_at = Some(Instant::now() - Duration::from_secs(1));
+        assert!(s.take_due_clipboard_clear());
+        assert!(!s.take_due_clipboard_clear());
+
+        let info = UpdateInfo {
+            tag: "v1.2.0".into(),
+            setup_url: "https://github.com/boydovid/passkey-vault/releases/download/v1.2.0/PasskeyVault-1.2.0-Setup.exe".into(),
+            notes: "Quiet".into(),
+        };
+        s.bg_tx
+            .send(BgEvent::QuietUpdateChecked(Ok(UpdateCheckOutcome::Available(
+                info.clone(),
+            ))))
+            .unwrap();
+        assert!(s.poll_background());
+        assert_eq!(s.quiet_update, Some(info.clone()));
+        assert!(s.available_update.is_none());
+        s.open_quiet_update();
+        assert!(s.quiet_update.is_none());
+        assert_eq!(s.available_update, Some(info));
+    }
+
+    #[test]
+    fn session_locked_event_locks_enabled_vault() {
+        let mut s = AppState::new(Arc::new(DemoStore::new()));
+        s.lock_enabled = true;
+
+        s.bg_tx.send(BgEvent::SessionLocked).unwrap();
+        assert!(s.poll_background());
+        assert!(s.locked);
+    }
+
+    #[test]
+    fn bulk_select_all_and_select_duplicates() {
+        let store = Arc::new(MockStore {
+            list_results: std::sync::Mutex::new(vec![Ok(vec![
+                pk(1, "github.com", "octo@example.com", true, true),
+                pk(2, "github.com", "octo@example.com", false, true),
+                pk(3, "google.com", "alex@gmail.com", true, false),
+            ])]),
+            delete_result: Ok(()),
+        });
+        let mut s = AppState::new(store);
+        s.toggle_bulk_mode();
+        s.select_all_visible_removable();
+        assert_eq!(s.bulk_selected.len(), 2);
+
+        // Calling again toggles off all visible removable items.
+        s.select_all_visible_removable();
+        assert!(s.bulk_selected.is_empty());
+
+        s.select_duplicate_removable();
+        assert_eq!(s.bulk_selected, vec![vec![1], vec![2]]);
+    }
+
+    #[test]
+    fn vault_summary_counts_synced_device_locked_and_duplicates() {
+        let store = Arc::new(MockStore {
+            list_results: std::sync::Mutex::new(vec![Ok(vec![
+                pk(1, "github.com", "octo@example.com", true, true),
+                pk(2, "stripe.com", "finance@example.com", false, false),
+            ])]),
+            delete_result: Ok(()),
+        });
+        let s = AppState::new(store);
+        assert_eq!(s.vault_summary(), (1, 1, 1, 0));
+    }
+
+    #[test]
+    fn system_theme_change_updates_only_when_theme_mode_is_system() {
+        let mut s = AppState::new(Arc::new(DemoStore::new()));
+        s.theme_mode = ThemeMode::Dark;
+        s.dark_mode = true;
+        s.bg_tx.send(BgEvent::SystemThemeChanged(false)).unwrap();
+        assert!(s.poll_background());
+        assert!(s.dark_mode);
+
+        s.theme_mode = ThemeMode::System;
+        s.bg_tx.send(BgEvent::SystemThemeChanged(false)).unwrap();
+        assert!(s.poll_background());
+        assert!(!s.dark_mode);
+
+        s.bg_tx.send(BgEvent::SystemThemeChanged(true)).unwrap();
+        assert!(s.poll_background());
+        assert!(s.dark_mode);
     }
 }

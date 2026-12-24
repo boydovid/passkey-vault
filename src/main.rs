@@ -4,27 +4,36 @@
 mod backend;
 mod icons;
 mod lock;
+mod prefs;
+mod session;
 mod state;
 mod theme;
 mod updater;
+mod win_sys;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rune::tok::{radius, type_};
 use rune::{
-    App, AppSpec, ChromeInsets, ClipboardOffer, Color, Cx, El, Key, KeyEvent, ScrollSpec,
-    TextEdit, Titlebar, Tx, col, el, row, text, text_input,
+    App, AppSpec, ChromeInsets, ClipboardOffer, CloseResponse, Color, Cx, El, Key, KeyEvent,
+    ScrollSpec, TextEdit, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, col, el,
+    row, text, text_input,
 };
 
 use crate::lock::BiometricStatus;
 use backend::{DemoStore, Passkey, PasskeyStore, WindowsHelloStore, domain_monogram};
 use icons::ui_icon;
-use state::{AppState, BannerKind, CopiedField, EncodingKind, FilterKind, PendingDelete, Toast};
+use state::{
+    AppState, BannerKind, CopiedField, EncodingKind, FilterKind, PendingDelete, ThemeMode, Toast,
+};
 use theme::{Palette, space};
 
 static LAST_COMPACT: AtomicBool = AtomicBool::new(false);
+static LAST_WIN_W: AtomicU32 = AtomicU32::new(1040);
+static LAST_WIN_H: AtomicU32 = AtomicU32::new(700);
+static APP_HANDLE: OnceLock<rune::AppHandle<AppState>> = OnceLock::new();
 /// One-shot request to focus the lock screen passcode field once it renders.
 static LOCK_FOCUS_PENDING: AtomicBool = AtomicBool::new(false);
 const TITLEBAR_HEIGHT: f32 = 42.0;
@@ -71,7 +80,7 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
 /// skips the passcode check and applies the named state directly, which keeps
 /// screenshot runs free of Windows Hello prompts.
 fn app_setup(s: &mut AppState, w: rune::Waker) {
-    s.set_waker(w);
+    s.set_waker(w.clone());
     let args: Vec<String> = std::env::args().collect();
     let headless = args.iter().any(|a| {
         a == "--snap" || a == "--list-scenes" || a == "--list-stories"
@@ -81,10 +90,17 @@ fn app_setup(s: &mut AppState, w: rune::Waker) {
         .position(|a| a == "--scene")
         .and_then(|i| args.get(i + 1));
     if !headless && scene.is_none() {
+        s.load_user_prefs();
         s.init_lock();
         if s.locked {
             LOCK_FOCUS_PENDING.store(true, Ordering::Relaxed);
         }
+        s.start_quiet_update_check();
+        session::start_session_lock_watcher(s.bg_sender(), w.clone());
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(10));
+            w();
+        });
     }
     if let Some(name) = scene {
         if let Some((_, apply)) = SCENES.iter().find(|(n, _)| n == name) {
@@ -100,6 +116,7 @@ fn main() {
         .iter()
         .any(|a| a == "--snap" || a == "--list-scenes" || a == "--list-stories");
     let scene = args.iter().position(|a| a == "--scene").is_some();
+    let start_minimized = args.iter().any(|a| a == "--minimized");
 
     if args.iter().any(|a| a == "--list-count") {
         let store: Box<dyn PasskeyStore> = if demo {
@@ -134,22 +151,124 @@ fn main() {
         init_live
     };
 
-    App::new(AppSpec::<AppState> {
+    let (init_w, init_h) = if !headless && !scene {
+        let p = prefs::load_prefs();
+        LAST_WIN_W.store(p.window_w, Ordering::Relaxed);
+        LAST_WIN_H.store(p.window_h, Ordering::Relaxed);
+        (p.window_w as f32, p.window_h as f32)
+    } else {
+        (1040.0, 700.0)
+    };
+
+    let app = App::new(AppSpec::<AppState> {
         min_size: Some((440.0, 480.0)),
         setup: Some(app_setup),
         poll: Some(|s, _now, tx| {
-            let changed = s.poll_background();
-            if s.locked && LOCK_FOCUS_PENDING.swap(false, Ordering::Relaxed) {
+            let was_locked = s.locked;
+            let mut changed = s.poll_background();
+            if s.take_due_clipboard_clear() {
+                let _ = rune::clipboard::clipboard_write_formats(ClipboardOffer::new().text(""));
+                changed = true;
+            }
+            if s.locked && (!was_locked || LOCK_FOCUS_PENDING.swap(false, Ordering::Relaxed)) {
                 tx.focus_when_shown("lock-passcode", false);
             }
             changed
         }),
         on_key: Some(on_global_key),
         scenes: SCENES,
-        ..AppSpec::new("Passkey Vault", (1040.0, 700.0), init_fn, view)
+        ..AppSpec::new("Passkey Vault", (init_w, init_h), init_fn, view)
     })
-    .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
-    .run();
+    .titlebar(Titlebar::new(TITLEBAR_HEIGHT));
+
+    let handle = app.handle();
+    let _ = APP_HANDLE.set(handle.clone());
+    let app = app
+        .on_close_request(|s, _tx| {
+            s.set_window_size(
+                LAST_WIN_W.load(Ordering::Relaxed),
+                LAST_WIN_H.load(Ordering::Relaxed),
+            );
+            if s.minimize_to_tray {
+                if s.lock_enabled && !s.locked && !s.verifying {
+                    s.lock_now();
+                    LOCK_FOCUS_PENDING.store(true, Ordering::Relaxed);
+                }
+                if let Some(h) = APP_HANDLE.get() {
+                    h.hide();
+                }
+                CloseResponse::Defer
+            } else {
+                CloseResponse::Close
+            }
+        })
+        .on_close(|s, _| {
+            s.set_window_size(
+                LAST_WIN_W.load(Ordering::Relaxed),
+                LAST_WIN_H.load(Ordering::Relaxed),
+            );
+        });
+
+    let _tray = if !headless && !scene {
+        let icon = TrayIcon::from_png_resized(include_bytes!("../assets/app-icon.png"), 32)
+            .unwrap_or_else(|_| TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]));
+        let spec = TraySpec::new("dev.passkeyvault.app", "Passkey Vault", icon).menu(vec![
+            TrayItem::Action {
+                id: "show".to_string(),
+                label: "Show Passkey Vault".to_string(),
+                enabled: true,
+            },
+            TrayItem::Action {
+                id: "lock".to_string(),
+                label: "Lock vault".to_string(),
+                enabled: true,
+            },
+            TrayItem::Separator,
+            TrayItem::Action {
+                id: "quit".to_string(),
+                label: "Quit".to_string(),
+                enabled: true,
+            },
+        ]);
+        Tray::new(spec, move |ev| match ev {
+            TrayEvent::Activate { .. } => {
+                handle.show();
+                handle.focus();
+            }
+            TrayEvent::Menu(id) => match id.as_str() {
+                "show" => {
+                    handle.show();
+                    handle.focus();
+                }
+                "lock" => {
+                    handle.update(|s, _| {
+                        if s.lock_enabled {
+                            s.lock_now();
+                            LOCK_FOCUS_PENDING.store(true, Ordering::Relaxed);
+                        }
+                    });
+                }
+                "quit" => {
+                    rune::tray::remove_all();
+                    std::process::exit(0);
+                }
+                _ => {}
+            },
+            _ => {}
+        })
+        .ok()
+    } else {
+        None
+    };
+
+    let handle_for_min = APP_HANDLE.get().cloned();
+    if start_minimized && !headless && !scene {
+        if let Some(h) = handle_for_min {
+            h.hide();
+        }
+    }
+
+    app.run();
 }
 
 fn copy_text(s: &mut AppState, field: CopiedField, value: String) {
@@ -175,6 +294,25 @@ fn on_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         return false;
+    }
+    s.touch_activity();
+    if ev.key == Key::Command('l') && s.lock_enabled && !s.verifying && !s.installing_update {
+        s.app_menu_open = false;
+        s.show_shortcuts = false;
+        s.pending_delete = None;
+        s.lock_now();
+        LOCK_FOCUS_PENDING.store(true, Ordering::Relaxed);
+        return true;
+    }
+    if ev.key == Key::Command(',') && !s.verifying && !s.installing_update {
+        if s.show_settings {
+            s.close_settings();
+        } else {
+            s.app_menu_open = false;
+            s.show_shortcuts = false;
+            s.open_settings();
+        }
+        return true;
     }
     if s.app_menu_open {
         if ev.key == Key::Escape {
@@ -292,6 +430,10 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let insets = cx.chrome_insets();
     let visible = s.visible_passkeys();
     let [_, _, vw, vh] = cx.visible_viewport();
+    if vw >= 440.0 && vh >= 480.0 {
+        LAST_WIN_W.store(vw.round() as u32, Ordering::Relaxed);
+        LAST_WIN_H.store(vh.round() as u32, Ordering::Relaxed);
+    }
     let is_compact = vw < 760.0;
     LAST_COMPACT.store(is_compact, Ordering::Relaxed);
 
@@ -410,6 +552,15 @@ fn top_bar(
     vw: f32,
     is_compact: bool,
 ) -> El {
+    let mut btn_row = row()
+        .gap(4.0)
+        .center_y()
+        .child(ui_icon(&icons::VAULT_LOGO, 16.0, p.fg));
+    if s.quiet_update.is_some() {
+        btn_row = btn_row.child(el().size(6.0, 6.0).radius(3.0).fill(p.primary));
+    }
+    btn_row = btn_row.child(ui_icon(&icons::CHEVRON_DOWN, 12.0, p.muted_fg));
+
     let app_menu_btn = el()
         .key("app-menu-btn")
         .h(28.0)
@@ -422,13 +573,7 @@ fn top_bar(
         })
         .hover(p.row_hover)
         .center_y()
-        .child(
-            row()
-                .gap(4.0)
-                .center_y()
-                .child(ui_icon(&icons::VAULT_LOGO, 16.0, p.fg))
-                .child(ui_icon(&icons::CHEVRON_DOWN, 12.0, p.muted_fg)),
-        )
+        .child(btn_row)
         .on_press(|s: &mut AppState| s.app_menu_open = !s.app_menu_open);
 
     let sidebar_icon = if is_compact {
@@ -625,7 +770,7 @@ fn app_menu_popover(s: &AppState, p: Palette, insets: ChromeInsets, is_compact: 
         p,
     )
     .on_press(|s: &mut AppState| {
-        s.dark_mode = !s.dark_mode;
+        s.toggle_dark_mode();
         s.app_menu_open = false;
     });
 
@@ -641,27 +786,59 @@ fn app_menu_popover(s: &AppState, p: Palette, insets: ChromeInsets, is_compact: 
         s.show_shortcuts = true;
     });
 
-    let update_item = menu_row(
-        "menu-check-updates",
-        &icons::UPDATE_CHECK,
-        if s.checking_updates {
-            "Checking for updates…"
-        } else {
-            "Check for Updates"
-        },
-        Some(version_str),
+    let update_item = if let Some(info) = &s.quiet_update {
+        row()
+            .key("menu-check-updates")
+            .w_full()
+            .px(space::MD)
+            .py(space::SM)
+            .gap(space::SM)
+            .radius(8.0)
+            .hover(p.row_hover)
+            .center_y()
+            .child(ui_icon(&icons::UPDATE_CHECK, 14.0, p.primary))
+            .child(text("Update available").grow(1.0).font(type_::LABEL).color(p.fg))
+            .child(
+                text(info.tag.clone())
+                    .font(
+                        type_::MONO_CAPTION
+                            .family(rune::Family::Named("Consolas, ui-monospace")),
+                    )
+                    .color(p.primary),
+            )
+            .on_press(|s: &mut AppState| {
+                s.app_menu_open = false;
+                s.open_quiet_update();
+            })
+    } else {
+        menu_row(
+            "menu-check-updates",
+            &icons::UPDATE_CHECK,
+            if s.checking_updates {
+                "Checking for updates…"
+            } else {
+                "Check for Updates"
+            },
+            Some(version_str),
+            p,
+        )
+        .on_press(|s: &mut AppState| {
+            s.app_menu_open = false;
+            s.start_check_updates();
+        })
+    };
+
+    let settings_item = menu_row(
+        "menu-settings",
+        &icons::SETTINGS,
+        "Settings",
+        Some("Ctrl + ,"),
         p,
     )
     .on_press(|s: &mut AppState| {
         s.app_menu_open = false;
-        s.start_check_updates();
+        s.open_settings();
     });
-
-    let settings_item = menu_row("menu-settings", &icons::SETTINGS, "Settings", None, p)
-        .on_press(|s: &mut AppState| {
-            s.app_menu_open = false;
-            s.open_settings();
-        });
 
     let mut menu = col()
         .key("app-menu-popover")
@@ -686,7 +863,7 @@ fn app_menu_popover(s: &AppState, p: Palette, insets: ChromeInsets, is_compact: 
         menu = menu
             .child(el().w_full().h(1.0).fill(p.border))
             .child(
-                menu_row("menu-lock", &icons::LOCK, "Lock vault", None, p).on_press(
+                menu_row("menu-lock", &icons::LOCK, "Lock vault", Some("Ctrl + L"), p).on_press(
                     |s: &mut AppState| {
                         s.app_menu_open = false;
                         s.lock_now();
@@ -807,7 +984,7 @@ fn sidebar(
                 .single_line()
                 .grow(1.0)
                 .color(p.fg)
-                .placeholder("Search domain or user", p.muted_fg)
+                .placeholder("Search domain, user, or ID", p.muted_fg)
                 .on_edit(|s: &mut AppState| &mut s.search)
                 .on_input_change(|s: &mut AppState, _| s.ensure_valid_selection()),
         );
@@ -887,7 +1064,7 @@ fn sidebar(
                     p.muted_fg
                 }),
         )
-        .on_press(|s: &mut AppState| s.group_by_domain = !s.group_by_domain);
+        .on_press(|s: &mut AppState| s.toggle_group_by_domain());
 
     let select_btn = row()
         .key("bulk-mode-btn")
@@ -937,7 +1114,56 @@ fn sidebar(
         .child(sort_btn)
         .child(row().gap(2.0).center_y().child(group_pill).child(select_btn));
 
+    let dup_keys = s.duplicate_keys();
+    let dup_count = s.duplicate_count();
+
     let mut list = col().key("passkey-list").w_full().gap(2.0);
+
+    if dup_count > 0 {
+        let dup_active = s.filter == FilterKind::Duplicates;
+        list = list.child(
+            row()
+                .key("duplicates-filter-chip")
+                .w_full()
+                .px(space::SM)
+                .py(6.0)
+                .gap(space::SM)
+                .radius(8.0)
+                .fill(if dup_active {
+                    p.warning_soft
+                } else {
+                    p.muted_surface
+                })
+                .border(1.0, p.border)
+                .hover(p.row_hover)
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(space::XS)
+                        .center_y()
+                        .child(ui_icon(&icons::ALERT_TRIANGLE, 13.0, p.warning_fg))
+                        .child(
+                            text(format!("{dup_count} duplicate passkeys"))
+                                .font(type_::LABEL)
+                                .color(p.warning_fg),
+                        ),
+                )
+                .child(
+                    text(if dup_active { "Show all" } else { "Filter" })
+                        .font(type_::LABEL)
+                        .color(p.muted_fg),
+                )
+                .on_press(move |s: &mut AppState| {
+                    s.filter = if s.filter == FilterKind::Duplicates {
+                        FilterKind::All
+                    } else {
+                        FilterKind::Duplicates
+                    };
+                    s.ensure_valid_selection();
+                }),
+        );
+    }
 
     if visible.is_empty() && !s.loading {
         let is_filtered = !s.passkeys.is_empty();
@@ -990,12 +1216,20 @@ fn sidebar(
                     ),
             );
             for pk in items {
-                list = list.child(passkey_row(s, pk, p, is_drawer));
+                let is_dup = dup_keys.contains(&(
+                    pk.rp_id.to_ascii_lowercase(),
+                    pk.account_label().to_ascii_lowercase(),
+                ));
+                list = list.child(passkey_row(s, pk, p, is_drawer, is_dup));
             }
         }
     } else {
         for pk in visible {
-            list = list.child(passkey_row(s, pk, p, is_drawer));
+            let is_dup = dup_keys.contains(&(
+                pk.rp_id.to_ascii_lowercase(),
+                pk.account_label().to_ascii_lowercase(),
+            ));
+            list = list.child(passkey_row(s, pk, p, is_drawer, is_dup));
         }
     }
 
@@ -1026,6 +1260,38 @@ fn sidebar(
     if s.bulk_mode {
         let sel_count = s.bulk_selected.len();
         let can_del = sel_count > 0 && !s.loading;
+        let mut left_bulk = row()
+            .gap(space::XS)
+            .center_y()
+            .child(
+                text(format!("{sel_count} selected"))
+                    .font(type_::LABEL)
+                    .color(p.muted_fg),
+            )
+            .child(
+                el().key("bulk-select-all")
+                    .px(6.0)
+                    .py(3.0)
+                    .radius(5.0)
+                    .fill(p.muted_surface)
+                    .border(1.0, p.border)
+                    .hover(p.row_hover)
+                    .child(text("All").font(type_::LABEL).color(p.fg))
+                    .on_press(|s: &mut AppState| s.select_all_visible_removable()),
+            );
+        if dup_count > 0 {
+            left_bulk = left_bulk.child(
+                el().key("bulk-select-dups")
+                    .px(6.0)
+                    .py(3.0)
+                    .radius(5.0)
+                    .fill(p.warning_soft)
+                    .border(1.0, p.border)
+                    .hover(p.row_hover)
+                    .child(text("Dups").font(type_::LABEL).color(p.warning_fg))
+                    .on_press(|s: &mut AppState| s.select_duplicate_removable()),
+            );
+        }
         panel = panel
             .child(el().w_full().h(1.0).fill(p.border))
             .child(
@@ -1036,11 +1302,7 @@ fn sidebar(
                     .py(space::SM)
                     .justify_between()
                     .center_y()
-                    .child(
-                        text(format!("{sel_count} selected"))
-                            .font(type_::LABEL)
-                            .color(p.muted_fg),
-                    )
+                    .child(left_bulk)
                     .child(
                         el().key("bulk-delete-btn")
                             .px(space::MD)
@@ -1065,6 +1327,28 @@ fn sidebar(
                                     s.request_bulk_delete();
                                 }
                             }),
+                    ),
+            );
+    } else if !s.passkeys.is_empty() {
+        let (synced_n, device_n, locked_n, _) = s.vault_summary();
+        let mut summary = format!("{synced_n} synced · {device_n} device-only");
+        if locked_n > 0 {
+            summary.push_str(&format!(" · {locked_n} locked"));
+        }
+        panel = panel
+            .child(el().w_full().h(1.0).fill(p.border))
+            .child(
+                row()
+                    .key("vault-risk-summary")
+                    .w_full()
+                    .px(space::MD)
+                    .py(6.0)
+                    .child(
+                        text(summary)
+                            .w_full()
+                            .truncate()
+                            .font(type_::LABEL)
+                            .color(p.muted_fg),
                     ),
             );
     }
@@ -1106,7 +1390,13 @@ fn filter_pill(
         })
 }
 
-fn passkey_row(s: &AppState, pk: &Passkey, p: Palette, close_drawer: bool) -> El {
+fn passkey_row(
+    s: &AppState,
+    pk: &Passkey,
+    p: Palette,
+    close_drawer: bool,
+    is_dup: bool,
+) -> El {
     let is_selected = s.selected_id.as_deref() == Some(pk.credential_id.as_slice());
     let is_bulk_checked = s.is_bulk_selected(&pk.credential_id);
     let id_clone = pk.credential_id.clone();
@@ -1150,6 +1440,15 @@ fn passkey_row(s: &AppState, pk: &Passkey, p: Palette, close_drawer: bool) -> El
         );
 
     let mut trailing = row().gap(space::XS).center_y();
+    if is_dup {
+        trailing = trailing.child(
+            el().px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(p.warning_soft)
+                .child(text("Dup").font(type_::LABEL).color(p.warning_fg)),
+        );
+    }
     if !pk.removable {
         trailing = trailing.child(ui_icon(&icons::LOCK, 12.0, p.muted_fg));
     }
@@ -1241,6 +1540,37 @@ fn inspector(s: &AppState, p: Palette, is_compact: bool) -> El {
             );
     };
 
+    let mut header_actions = row().gap(space::XS).center_y();
+    if let Some((site_url, is_direct)) = backend::manage_passkey_url(&pk.rp_id) {
+        header_actions = header_actions.child(
+            row()
+                .key("open-site-btn")
+                .px(space::SM)
+                .py(6.0)
+                .gap(space::XS)
+                .radius(radius::SM)
+                .fill(p.muted_surface)
+                .border(1.0, p.border)
+                .hover(p.row_hover)
+                .center_y()
+                .child(ui_icon(&icons::EXTERNAL_LINK, 13.0, p.fg))
+                .child(
+                    text(if is_direct {
+                        "Manage passkeys"
+                    } else {
+                        "Open site"
+                    })
+                    .font(type_::LABEL)
+                    .color(p.fg),
+                )
+                .on_press(move |s: &mut AppState| {
+                    if let Err(err) = backend::open_https_url(&site_url) {
+                        s.set_toast(BannerKind::Error, err);
+                    }
+                }),
+        );
+    }
+
     let header = row()
         .w_full()
         .gap(space::LG)
@@ -1275,9 +1605,14 @@ fn inspector(s: &AppState, p: Palette, is_compact: bool) -> El {
                         .font(type_::BODY)
                         .color(p.muted_fg),
                 ),
-        );
+        )
+        .child(header_actions);
 
-    let status_pills = row()
+    let is_dup = s.duplicate_keys().contains(&(
+        pk.rp_id.to_ascii_lowercase(),
+        pk.account_label().to_ascii_lowercase(),
+    ));
+    let mut status_pills = row()
         .gap(space::SM)
         .child(status_pill(
             if pk.backed_up {
@@ -1313,6 +1648,15 @@ fn inspector(s: &AppState, p: Palette, is_compact: bool) -> El {
             p.muted_fg,
             p,
         ));
+    if is_dup {
+        status_pills = status_pills.child(status_pill(
+            &icons::ALERT_TRIANGLE,
+            "Duplicate",
+            p.warning_soft,
+            p.warning_fg,
+            p,
+        ));
+    }
 
     let display_val = if pk.user_display_name.is_empty() {
         "—"
@@ -1582,9 +1926,7 @@ fn encoding_pill(
                 .color(if is_on { p.on_primary } else { p.muted_fg }),
         )
         .on_press(move |s: &mut AppState| {
-            s.encoding = kind;
-            s.copied_field = None;
-            s.copied_until = None;
+            s.set_encoding(kind);
         })
 }
 
@@ -1934,8 +2276,129 @@ fn settings_page(s: &AppState, p: Palette, is_compact: bool) -> El {
             ),
         );
     } else {
+        let mut timeout_pills = row().gap(space::XS).center_y();
+        for (mins, label) in [(0u32, "Off"), (1, "1m"), (5, "5m"), (15, "15m")] {
+            let active = s.auto_lock_mins == mins;
+            timeout_pills = timeout_pills.child(
+                el().key(format!("auto-lock-{mins}"))
+                    .px(space::SM)
+                    .py(4.0)
+                    .radius(radius::SM)
+                    .fill(if active { p.primary } else { p.muted_surface })
+                    .border(1.0, if active { p.primary } else { p.border })
+                    .hover(if active { p.primary } else { p.row_hover })
+                    .child(
+                        text(label)
+                            .font(type_::LABEL)
+                            .color(if active { p.on_primary } else { p.muted_fg }),
+                    )
+                    .on_press(move |s: &mut AppState| s.set_auto_lock_mins(mins)),
+            );
+        }
+        let auto_lock_row = row()
+            .w_full()
+            .px(space::MD)
+            .py(space::SM)
+            .gap(space::MD)
+            .radius(8.0)
+            .fill(p.surface)
+            .border(1.0, p.border)
+            .justify_between()
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text("Auto-lock after inactivity").font(type_::LABEL).color(p.fg))
+                    .child(
+                        text("Lock automatically when idle")
+                            .font(type_::LABEL)
+                            .color(p.muted_fg),
+                    ),
+            )
+            .child(timeout_pills);
+
         lock_card = lock_card
             .child(windows_hello_toggle(s, p))
+            .child(auto_lock_row)
+            .child(el().w_full().h(1.0).fill(p.border))
+            .child(text("Change passcode").font(type_::LABEL).color(p.fg))
+            .child(passcode_input_box(
+                "settings-change-current",
+                "Current passcode",
+                "Current passcode",
+                &s.passcode_current,
+                |s| &mut s.passcode_current,
+                |s, tx| {
+                    if s.passcode_input.text.is_empty() {
+                        tx.focus("settings-change-new", false);
+                    } else {
+                        s.submit_change_passcode();
+                    }
+                },
+                p,
+            ))
+            .child(passcode_input_box(
+                "settings-change-new",
+                "New passcode",
+                "New passcode",
+                &s.passcode_input,
+                |s| &mut s.passcode_input,
+                |s, tx| {
+                    if s.passcode_confirm.text.is_empty() {
+                        tx.focus("settings-change-confirm", false);
+                    } else {
+                        s.submit_change_passcode();
+                    }
+                },
+                p,
+            ))
+            .child(passcode_input_box(
+                "settings-change-confirm",
+                "Confirm new passcode",
+                "Repeat new passcode",
+                &s.passcode_confirm,
+                |s| &mut s.passcode_confirm,
+                |s, _| s.submit_change_passcode(),
+                p,
+            ));
+
+        if let Some(err) = &s.change_error {
+            lock_card = lock_card.child(
+                text(err.clone())
+                    .w_full()
+                    .wrap()
+                    .font(type_::LABEL)
+                    .color(p.destructive),
+            );
+        }
+
+        lock_card = lock_card
+            .child(
+                row().w_full().justify_end().child(
+                    el().key("settings-change-passcode-btn")
+                        .px(space::LG)
+                        .py(6.0)
+                        .radius(radius::SM)
+                        .fill(if verifying { p.muted_surface } else { p.primary })
+                        .hover(if verifying {
+                            p.muted_surface
+                        } else {
+                            p.primary.alpha(0.85)
+                        })
+                        .child(
+                            text(if verifying {
+                                "Updating…"
+                            } else {
+                                "Update passcode"
+                            })
+                            .font(type_::LABEL)
+                            .color(if verifying { p.muted_fg } else { p.on_primary }),
+                        )
+                        .on_press(|s: &mut AppState| s.submit_change_passcode()),
+                ),
+            )
             .child(el().w_full().h(1.0).fill(p.border))
             .child(text("Remove passcode").font(type_::LABEL).color(p.fg))
             .child(
@@ -1949,8 +2412,8 @@ fn settings_page(s: &AppState, p: Palette, is_compact: bool) -> El {
                 "settings-remove-passcode",
                 "Current passcode",
                 "Current passcode",
-                &s.passcode_input,
-                |s| &mut s.passcode_input,
+                &s.remove_passcode_input,
+                |s| &mut s.remove_passcode_input,
                 |s, _| s.submit_remove_passcode(),
                 p,
             ));
@@ -1999,6 +2462,268 @@ fn settings_page(s: &AppState, p: Palette, is_compact: bool) -> El {
         );
     }
 
+    let toggle_switch = |on: bool| -> El {
+        row()
+            .w(34.0)
+            .h(20.0)
+            .padding(3.0)
+            .radius(10.0)
+            .fill(if on { p.primary } else { p.muted_surface })
+            .border(1.0, if on { p.primary } else { p.border_strong })
+            .center_y()
+            .child(if on { el().grow(1.0) } else { el() })
+            .child(
+                el().size(12.0, 12.0)
+                    .radius(6.0)
+                    .fill(if on { p.on_primary } else { p.muted_fg }),
+            )
+    };
+
+    let mut theme_pills = row().gap(space::XS).center_y();
+    for (mode, label) in [
+        (ThemeMode::System, "System"),
+        (ThemeMode::Dark, "Dark"),
+        (ThemeMode::Light, "Light"),
+    ] {
+        let active = s.theme_mode == mode;
+        theme_pills = theme_pills.child(
+            el().key(format!("theme-mode-{label}"))
+                .px(space::SM)
+                .py(4.0)
+                .radius(radius::SM)
+                .fill(if active { p.primary } else { p.muted_surface })
+                .border(1.0, if active { p.primary } else { p.border })
+                .hover(if active { p.primary } else { p.row_hover })
+                .child(
+                    text(label)
+                        .font(type_::LABEL)
+                        .color(if active { p.on_primary } else { p.muted_fg }),
+                )
+                .on_press(move |s: &mut AppState| s.set_theme_mode(mode)),
+        );
+    }
+
+    let mut clip_card = col()
+        .w_full()
+        .padding(space::LG)
+        .gap(space::MD)
+        .radius(10.0)
+        .fill(p.surface_elevated)
+        .border(1.0, p.border)
+        .child(text("Security & preferences").font(type_::LABEL).color(p.fg))
+        .child(
+            row()
+                .w_full()
+                .px(space::MD)
+                .py(space::SM)
+                .gap(space::MD)
+                .radius(8.0)
+                .fill(p.surface)
+                .border(1.0, p.border)
+                .justify_between()
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text("Appearance").font(type_::LABEL).color(p.fg))
+                        .child(
+                            text("Follow Windows Dark/Light mode or override")
+                                .font(type_::LABEL)
+                                .color(p.muted_fg),
+                        ),
+                )
+                .child(theme_pills),
+        )
+        .child(
+            row()
+                .key("settings-clipboard-clear-toggle")
+                .w_full()
+                .px(space::MD)
+                .py(space::SM)
+                .gap(space::MD)
+                .radius(8.0)
+                .fill(p.surface)
+                .border(1.0, p.border)
+                .hover(p.row_hover)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("Auto-clear clipboard after 30s")
+                                .font(type_::LABEL)
+                                .color(p.fg),
+                        )
+                        .child(
+                            text("Clears copied credential details automatically")
+                                .w_full()
+                                .wrap()
+                                .font(type_::LABEL)
+                                .color(p.muted_fg),
+                        ),
+                )
+                .child(toggle_switch(s.clipboard_auto_clear))
+                .on_press(|s: &mut AppState| s.toggle_clipboard_auto_clear()),
+        )
+        .child(
+            row()
+                .key("settings-tray-toggle")
+                .w_full()
+                .px(space::MD)
+                .py(space::SM)
+                .gap(space::MD)
+                .radius(8.0)
+                .fill(p.surface)
+                .border(1.0, p.border)
+                .hover(p.row_hover)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("Minimize to system tray on close")
+                                .font(type_::LABEL)
+                                .color(p.fg),
+                        )
+                        .child(
+                            text("Keeps Passkey Vault in the tray and locks when hidden")
+                                .w_full()
+                                .wrap()
+                                .font(type_::LABEL)
+                                .color(p.muted_fg),
+                        ),
+                )
+                .child(toggle_switch(s.minimize_to_tray))
+                .on_press(|s: &mut AppState| s.toggle_minimize_to_tray()),
+        )
+        .child(
+            row()
+                .key("settings-startup-toggle")
+                .w_full()
+                .px(space::MD)
+                .py(space::SM)
+                .gap(space::MD)
+                .radius(8.0)
+                .fill(p.surface)
+                .border(1.0, p.border)
+                .hover(p.row_hover)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("Start with Windows")
+                                .font(type_::LABEL)
+                                .color(p.fg),
+                        )
+                        .child(
+                            text("Launch automatically when you sign in")
+                                .w_full()
+                                .wrap()
+                                .font(type_::LABEL)
+                                .color(p.muted_fg),
+                        ),
+                )
+                .child(toggle_switch(s.run_at_startup))
+                .on_press(|s: &mut AppState| s.toggle_run_at_startup()),
+        );
+
+    if s.run_at_startup {
+        clip_card = clip_card.child(
+            row()
+                .key("settings-start-minimized-toggle")
+                .w_full()
+                .px(space::MD)
+                .py(space::SM)
+                .gap(space::MD)
+                .radius(8.0)
+                .fill(p.surface)
+                .border(1.0, p.border)
+                .hover(p.row_hover)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("Start minimized to tray")
+                                .font(type_::LABEL)
+                                .color(p.fg),
+                        )
+                        .child(
+                            text("Launch quietly in the notification area")
+                                .w_full()
+                                .wrap()
+                                .font(type_::LABEL)
+                                .color(p.muted_fg),
+                        ),
+                )
+                .child(toggle_switch(s.start_minimized))
+                .on_press(|s: &mut AppState| s.toggle_start_minimized()),
+        );
+    }
+
+    clip_card = clip_card.child(
+        row()
+            .w_full()
+            .px(space::MD)
+            .py(space::SM)
+            .gap(space::MD)
+            .radius(8.0)
+            .fill(p.surface)
+            .border(1.0, p.border)
+            .justify_between()
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text("Windows Settings").font(type_::LABEL).color(p.fg))
+                    .child(
+                        text("Open built-in Windows Passkeys or Windows Hello settings")
+                            .font(type_::LABEL)
+                            .color(p.muted_fg),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(space::XS)
+                    .center_y()
+                    .child(
+                        action_button("open-win-passkeys", "Passkeys", p).on_press(
+                            |s: &mut AppState| {
+                                if let Err(err) =
+                                    backend::open_windows_settings("ms-settings:savedpasskeys")
+                                {
+                                    s.set_toast(BannerKind::Error, err);
+                                }
+                            },
+                        ),
+                    )
+                    .child(
+                        action_button("open-win-hello", "Windows Hello", p).on_press(
+                            |s: &mut AppState| {
+                                if let Err(err) =
+                                    backend::open_windows_settings("ms-settings:signinoptions")
+                                {
+                                    s.set_toast(BannerKind::Error, err);
+                                }
+                            },
+                        ),
+                    ),
+            ),
+    );
+
     el().key("settings-page")
         .grow(1.0)
         .h_full()
@@ -2015,7 +2740,8 @@ fn settings_page(s: &AppState, p: Palette, is_compact: bool) -> El {
                 .padding(if is_compact { space::LG } else { space::XL })
                 .gap(space::LG)
                 .child(header)
-                .child(lock_card),
+                .child(lock_card)
+                .child(clip_card),
         )
 }
 
@@ -2221,6 +2947,8 @@ fn shortcuts_modal(p: Palette, vw: f32) -> El {
         ("Ctrl + Shift + C", "Copy Credential ID"),
         ("F5", "Refresh passkeys"),
         ("Delete", "Delete selected passkey(s)"),
+        ("Ctrl + L", "Lock vault"),
+        ("Ctrl + ,", "Open settings"),
         ("?", "Show keyboard shortcuts"),
         ("Escape", "Close modal, drawer, or search"),
     ];

@@ -60,6 +60,8 @@ Get the latest Windows installer from the [Releases page](https://github.com/boy
 | `Ctrl + Shift + C` | Copy Credential ID |
 | `F5` | Refresh passkeys |
 | `Delete` | Delete selected passkey(s) |
+| `Ctrl + L` | Lock vault |
+| `Ctrl + ,` | Open settings |
 | `?` | Show keyboard shortcuts |
 | `Escape` | Close modal, dropdown, drawer, or search |
 
